@@ -73,6 +73,37 @@ const TIME_LABELS: Record<PhotoTimeFilter, string> = {
   lastYear: "Last Year",
 };
 
+const captureDateFormat = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+const captionSegments = new Intl.Segmenter();
+
+function compactCaption(caption: string): string {
+  const text = caption.trim().split(/[。！？\n]|[.!?]\s/, 1)[0];
+  let width = 0;
+  let end = 0;
+  for (const { segment, index } of captionSegments.segment(text)) {
+    // Wide glyphs take about twice the space of Latin letters in a tile caption.
+    width +=
+      /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Extended_Pictographic}\uFF01-\uFF60]/u.test(
+        segment,
+      )
+        ? 2
+        : 1;
+    if (width > 26) {
+      const prefix = text.slice(0, end).trimEnd();
+      const lastSpace = prefix.lastIndexOf(" ");
+      const cutInsideWord =
+        /[a-z0-9]$/i.test(prefix) && /^[a-z0-9]/i.test(segment);
+      return `${cutInsideWord && lastSpace > 12 ? prefix.slice(0, lastSpace) : prefix}…`;
+    }
+    end = index + segment.length;
+  }
+  return text;
+}
+
 export interface PhotoSearchGridProps {
   fixedSection?: PhotoSection;
   excludeVideos?: boolean;
@@ -307,7 +338,7 @@ export function PhotoSearchGrid({
     <Grid
       columns={4}
       fit={Grid.Fit.Fill}
-      aspectRatio="4/3"
+      aspectRatio={excludeVideos ? "4/3" : "3/2"}
       filtering={false}
       isLoading={isLoading}
       searchText={searchText}
@@ -431,14 +462,24 @@ export function PhotoSearchGrid({
         <Grid.Section title={sectionTitle} subtitle={subtitleParts.join(" · ")}>
           {items.map((item) => {
             const previewPath = previewImagePath(item);
-            const itemTitle = item.shortCaption || item.filename;
-            const itemSubtitleParts = [
+            const itemTitle = item.shortCaption.trim() || item.filename;
+            const capturedAt = item.capturedAt
+              ? new Date(item.capturedAt)
+              : null;
+            const captureDate =
+              capturedAt && Number.isFinite(capturedAt.getTime())
+                ? captureDateFormat.format(capturedAt)
+                : null;
+            const itemMetadata = [
               item.isVideo && item.displayDuration
                 ? `Video · ${item.displayDuration}`
-                : item.displayAssetType,
-              item.displayCapturedAt,
-              item.matchLabel || undefined,
-            ].filter(Boolean);
+                : item.displayAssetType === "Poster / Meme"
+                  ? "Graphic"
+                  : item.displayAssetType,
+              captureDate,
+            ]
+              .filter(Boolean)
+              .join(" · ");
             const orderedPhotoActions = item.isVideo
               ? []
               : orderPhotoActions(defaultPhotoAction, {
@@ -451,9 +492,14 @@ export function PhotoSearchGrid({
             return (
               <Grid.Item
                 key={item.id}
+                id={item.id}
                 content={previewPath ? { source: previewPath } : Icon.Image}
-                title={itemTitle}
-                subtitle={itemSubtitleParts.join(" · ")}
+                title={
+                  item.isVideo
+                    ? compactCaption(itemTitle) || itemTitle
+                    : itemMetadata
+                }
+                subtitle={item.isVideo ? itemMetadata : undefined}
                 accessory={
                   item.isVideo
                     ? {
