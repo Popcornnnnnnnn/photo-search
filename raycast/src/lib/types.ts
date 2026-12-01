@@ -11,6 +11,13 @@ export type PhotoTimeFilter = "all" | "last30Days" | "thisYear" | "lastYear";
 
 export type SearchMode = "hybrid" | "lexical";
 
+export type DefaultPhotoAction =
+  | "openInApplePhotos"
+  | "openInPhotoSearch"
+  | "inspect"
+  | "copyImage"
+  | "quickLook";
+
 export interface BridgeRequest {
   op: "ping" | "search" | "load" | "offload" | "open-in-photos";
   query?: string;
@@ -81,6 +88,7 @@ export interface BridgeResponse {
 
 export interface ExtensionPreferences {
   searchMode: SearchMode;
+  defaultPhotoAction?: DefaultPhotoAction;
   autoStartCompanion: boolean;
   appPath?: string;
   resultLimit: string;

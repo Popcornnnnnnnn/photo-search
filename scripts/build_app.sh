@@ -23,7 +23,7 @@ CATEGORY="$(yaml_get category)"
 MIN_OS="$(yaml_get minimum_system_version)"
 FEED_URL="$(yaml_get feed_url)"
 ED_KEY="$(yaml_get sparkle_public_ed_key)"
-DEV_ID="$(yaml_get developer_id_application)"
+DEV_ID="${PHOTO_SEARCH_CODESIGN_IDENTITY-$(yaml_get developer_id_application)}"
 URL_SCHEME="$(yaml_get url_scheme)"
 
 VERSION="1.0.0"

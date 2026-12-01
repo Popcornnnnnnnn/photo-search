@@ -55,6 +55,12 @@ final class PhotoConnectionStore {
 enum PhotoConnectionService {
     @MainActor
     static func check() async throws -> PhotoConnectionIssue? {
+        let isReader = await Task.detached(priority: .utility) {
+            PhotoSyncSnapshot.readRole() == .reader
+        }.value
+        if isReader {
+            return await PhotoSearchDatabase.isAvailable() ? nil : .index
+        }
         let hasCustomProviderConfig = FileManager.default.fileExists(
             atPath: ModelProviderSettings.configurationURL.path
         )
@@ -67,8 +73,22 @@ enum PhotoConnectionService {
         }
         let configuration = ModelProviderSettings.loadConfiguration()
         let provider = configuration.effectiveProvider(worker: PhotoWorkerStatus.snapshot()) ?? .qwen4090
-        return try await check(index: { await PhotoSearchDatabase.isAvailable() }, provider: provider,
-                               session: .shared)
+        return try await check(index: { await PhotoSearchDatabase.isAvailable() }, isReader: false,
+                               provider: provider, session: .shared)
+    }
+
+    static func check(index: @Sendable () async -> Bool, isReader: Bool, provider: ModelProviderProfile,
+                      session: URLSession,
+                      chatGPTModels: @Sendable (String) async throws -> [ChatGPTModel] = {
+                          try await ChatGPTModelCatalog.load(accountID: $0)
+                      }) async throws -> PhotoConnectionIssue? {
+        if isReader {
+            let indexOK = await index()
+            try Task.checkCancellation()
+            return indexOK ? nil : .index
+        }
+        return try await check(index: index, provider: provider, session: session,
+                               chatGPTModels: chatGPTModels)
     }
 
     static func cleanMacCheck(

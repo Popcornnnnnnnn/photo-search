@@ -15,6 +15,7 @@ struct PhotoCard: View {
             ZStack {
                 PhotoThumbnailView(
                     path: photo.thumbnailPath,
+                    assetID: photo.id,
                     contentMode: contentMode,
                     maxPixelSize: 560,
                     animatesContentMode: true

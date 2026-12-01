@@ -406,6 +406,6 @@ class SearchTests(unittest.TestCase):
 
         with Database(legacy_path) as migrated:
             version = migrated.conn.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(version, 2)
+            self.assertGreaterEqual(version, 2)
             hits = migrated.search_docs_fts('"espresso"')
             self.assertEqual([row["asset_id"] for row in hits], ["legacy-1"])

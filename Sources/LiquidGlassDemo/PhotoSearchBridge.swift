@@ -197,7 +197,7 @@ enum PhotoSearchBridgeHandler {
             }
             let encoderStatus = await resolveEncoderSnapshot(encoder)
             do {
-                return try await photoSearchBackground {
+                var response = try await photoSearchBackground {
                     executeSynchronously(
                         request,
                         databasePath: databasePath,
@@ -205,6 +205,31 @@ enum PhotoSearchBridgeHandler {
                         encoderStatus: encoderStatus
                     )
                 }
+                if op == "search", var items = response.items {
+                    let missingIDs = items.compactMap { item in
+                        (!item.thumbnailPath.isEmpty && FileManager.default.fileExists(atPath: item.thumbnailPath))
+                            ? nil
+                            : item.id
+                    }
+                    if !missingIDs.isEmpty {
+                        let fetched = await PhotoPreviewCache.ensurePreviews(
+                            forAssetIDs: missingIDs,
+                            databasePath: databasePath
+                        )
+                        if !fetched.isEmpty {
+                            for idx in items.indices {
+                                if let path = fetched[items[idx].id] {
+                                    items[idx].thumbnailPath = path
+                                    if items[idx].filePath.isEmpty || !FileManager.default.fileExists(atPath: items[idx].filePath) {
+                                        items[idx].filePath = path
+                                    }
+                                }
+                            }
+                            response.items = items
+                        }
+                    }
+                }
+                return response
             } catch {
                 return BridgeResponse(
                     ok: false,
@@ -308,10 +333,20 @@ enum PhotoSearchBridgeHandler {
                     databasePath: databasePath
                 )
                 let items = output.photos.map { photo in
-                    BridgePhotoItem(
+                    var item = BridgePhotoItem(
                         photo: photo,
                         canOpenInPhotos: openableIDs.contains(photo.id)
                     )
+                    if let resolved = PhotoPreviewCache.resolvedPath(
+                        assetID: item.id,
+                        storedPath: item.thumbnailPath
+                    ) {
+                        item.thumbnailPath = resolved
+                        if item.filePath.isEmpty || !FileManager.default.fileExists(atPath: item.filePath) {
+                            item.filePath = resolved
+                        }
+                    }
+                    return item
                 }
 
                 return BridgeResponse(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -97,10 +98,24 @@ def export_video_for_indexing(identifier: str, modified_at: str | None, output_d
     result = json.loads(result_path.read_text(encoding="utf-8"))
     if result.get("error"):
         raise NativeHelperError(result["error"])
-    video = output_dir / "video.mov"
-    if result.get("video") != str(video) or not video.is_file():
+    raw_video = result.get("video")
+    if not isinstance(raw_video, str) or not raw_video:
         raise NativeHelperError("Photos did not produce the requested video")
-    return video
+    candidate = Path(raw_video)
+    root = output_dir.resolve()
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as error:
+        raise NativeHelperError("Photos did not produce the requested video") from error
+    if candidate.is_symlink() or resolved.parent != root:
+        raise NativeHelperError("Photos did not produce the requested video")
+    name = resolved.name
+    if not name.startswith("video.") or len(name) <= len("video."):
+        raise NativeHelperError("Photos did not produce the requested video")
+    ext = name[len("video."):]
+    if not (ext.isascii() and ext.isalnum()) or not resolved.is_file():
+        raise NativeHelperError("Photos did not produce the requested video")
+    return resolved
 
 
 def authorize_photos() -> dict[str, Any]:
@@ -119,3 +134,47 @@ def authorize_photos() -> dict[str, Any]:
     if payload.get("error") or not payload.get("authorized"):
         raise NativeHelperError(payload.get("error") or "Photos access was not granted")
     return payload
+
+
+def _run_cloud_id_mapping(flag: str, identifiers: list[str], error_message: str) -> dict[str, str]:
+    cleaned = [item for item in dict.fromkeys(identifiers) if item]
+    if not cleaned:
+        return {}
+    ensure_native()
+    app_bundle = PHOTO_EXPORTER.parents[2]
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        input_path = tmp_dir / "ids.json"
+        input_path.write_text(json.dumps(cleaned), encoding="utf-8")
+        result_path = tmp_dir / "result.json"
+        started_at = time.time()
+        process = subprocess.run(
+            [
+                "open", "-g", "-W", "-n", str(app_bundle), "--args",
+                "--output", str(tmp_dir), flag, str(input_path), "--no-prompt",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if process.returncode != 0 or not result_path.is_file() or result_path.stat().st_mtime < started_at - 1:
+            raise NativeHelperError(process.stderr.strip() or error_message)
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
+        if payload.get("error"):
+            raise NativeHelperError(payload["error"])
+        mappings = payload.get("mappings") or {}
+        return {str(key): str(val) for key, val in mappings.items() if key and val}
+
+
+def map_cloud_identifiers(local_ids: list[str]) -> dict[str, str]:
+    """Batch-map local `PHAsset.localIdentifier` values to cross-device `PHCloudIdentifier` strings."""
+    return _run_cloud_id_mapping(
+        "--map-cloud-ids", local_ids, "Photo exporter failed to map cloud identifiers"
+    )
+
+
+def resolve_cloud_identifiers(cloud_ids: list[str]) -> dict[str, str]:
+    """Batch-resolve cross-device `PHCloudIdentifier` strings to local `PHAsset.localIdentifier` values."""
+    return _run_cloud_id_mapping(
+        "--resolve-cloud-ids", cloud_ids, "Photo exporter failed to resolve cloud identifiers"
+    )

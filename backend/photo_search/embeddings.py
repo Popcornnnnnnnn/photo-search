@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 import fcntl
 import gc
 import threading
@@ -153,12 +154,90 @@ def resident_bytes() -> int:
     return 0
 
 
+def query_encoder_backend() -> str:
+    """Choose the query-text encoder backend (`mlx-text-<N>bit` or `torch-bf16-vl`).
+
+    Image and video indexing always stay on the full-precision `LocalEmbedder`.
+    When `LocalEmbedder` is already resident in this process (e.g. during batch
+    indexing or tests), `"auto"` reuses it rather than loading a second model.
+    """
+    requested = os.environ.get("PHOTO_SEARCH_QUERY_ENCODER_BACKEND", "auto").strip().lower()
+    if requested in {"torch", "torch-bf16", "torch-bf16-vl"}:
+        return "torch-bf16-vl"
+    if requested in {
+        "mlx",
+        "mlx4",
+        "mlx6",
+        "mlx8",
+        "mlx-text",
+        "mlx-4bit",
+        "mlx-4bit-text",
+        "mlx-6bit",
+        "mlx-8bit",
+    }:
+        from . import mlx_query_encoder
+
+        return mlx_query_encoder.active_backend_name()
+    if requested not in {"", "auto"}:
+        raise ValueError(f"Unsupported PHOTO_SEARCH_QUERY_ENCODER_BACKEND: {requested}")
+    if local_embedder.cache_info().currsize > 0:
+        return "torch-bf16-vl"
+    from . import mlx_query_encoder
+
+    if mlx_query_encoder.is_available():
+        return mlx_query_encoder.active_backend_name()
+    return "torch-bf16-vl"
+
+
+def is_query_embedder_loaded() -> bool:
+    if local_embedder.cache_info().currsize > 0:
+        return True
+    if query_encoder_backend().startswith("mlx-text"):
+        from . import mlx_query_encoder
+
+        return mlx_query_encoder.is_mlx_query_loaded()
+    return False
+
+
+def load_query_embedder(progress=None):
+    if query_encoder_backend().startswith("mlx-text"):
+        from . import mlx_query_encoder
+
+        return mlx_query_encoder.load_mlx_query_embedder(progress=progress)
+    return load_local_embedder(progress=progress)
+
+
+def unload_query_embedder() -> None:
+    embed_query.cache_clear()
+    if "photo_search.mlx_query_encoder" in sys.modules:
+        from . import mlx_query_encoder
+
+        mlx_query_encoder.unload_mlx_query_embedder()
+    if local_embedder.cache_info().currsize > 0:
+        unload_local_embedder()
+
+
+def query_resident_bytes() -> int:
+    if local_embedder.cache_info().currsize > 0:
+        return resident_bytes()
+    if query_encoder_backend().startswith("mlx-text"):
+        from . import mlx_query_encoder
+
+        return mlx_query_encoder.mlx_query_resident_bytes()
+    return 0
+
+
 @lru_cache(maxsize=128)
 def embed_query(query: str) -> tuple[float, ...]:
     global _query_waiters
+    backend = query_encoder_backend()
     with _query_condition:
         _query_waiters += 1
     try:
+        if backend.startswith("mlx-text"):
+            from .mlx_query_encoder import mlx_embed_query
+
+            return mlx_embed_query(query)
         with _lock:
             return tuple(local_embedder().encode(text=query))
     finally:

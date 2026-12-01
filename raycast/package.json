@@ -67,6 +67,36 @@
       ]
     },
     {
+      "name": "defaultPhotoAction",
+      "title": "Default Photo Action",
+      "description": "Primary action triggered by Return (↵) on a photo in Raycast.",
+      "type": "dropdown",
+      "required": true,
+      "default": "openInApplePhotos",
+      "data": [
+        {
+          "title": "Open in Apple Photos",
+          "value": "openInApplePhotos"
+        },
+        {
+          "title": "Open in Photo Search",
+          "value": "openInPhotoSearch"
+        },
+        {
+          "title": "Inspect Details (View in Raycast)",
+          "value": "inspect"
+        },
+        {
+          "title": "Copy Image",
+          "value": "copyImage"
+        },
+        {
+          "title": "Toggle Quick Look",
+          "value": "quickLook"
+        }
+      ]
+    },
+    {
       "name": "autoStartCompanion",
       "title": "Auto-Start Photo Search in Background",
       "description": "Launch Photo Search silently in the background when hybrid visual search is needed.",

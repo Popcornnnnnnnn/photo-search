@@ -67,7 +67,7 @@ export default function Command() {
   const handleWarmUp = async () => {
     const toast = await showToast({
       style: Toast.Style.Animated,
-      title: "Loading Local Visual Model (~4.6 GB)…",
+      title: "Loading Local Visual Model…",
     });
     try {
       const sock = defaultSocketPath();

@@ -97,8 +97,10 @@ def import_photos_manifest(
                             preprocess_version="video-frames-5s-v1")
         if sampling_strategy:
             metadata["sampling_strategy"] = sampling_strategy
+        cloud_id = str(record.get("cloud_identifier") or "")
         if unchanged and previous["is_available"] and previous["source_kind"] == source_kind and (
             previous["metadata_json"] == json.dumps(metadata, ensure_ascii=False)
+            and (not cloud_id or previous["cloud_identifier"] == cloud_id)
             and all(previous[key] == record.get(key) for key in ("filename", "captured_at", "width", "height"))
         ):
             imported += 1
@@ -108,6 +110,7 @@ def import_photos_manifest(
                 "id": record["id"],
                 "source_kind": source_kind,
                 "source_identifier": record["local_identifier"],
+                "cloud_identifier": cloud_id,
                 "file_path": str(destination),
                 "thumbnail_path": str(thumbnail),
                 "sha256": digest,

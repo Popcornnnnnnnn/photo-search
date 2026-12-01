@@ -11,6 +11,11 @@ enum PhotoEncoderCommand {
         configured() ?? bundled()
     }
 
+    static func cliCommand(_ subcommand: String, arguments: [String] = []) -> [String]? {
+        guard let command = resolve(), command.last == "encoder-serve" else { return nil }
+        return Array(command.dropLast()) + [subcommand] + arguments
+    }
+
     private static var configurationURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/PhotoSearch/backend.json")
@@ -56,6 +61,7 @@ final class PhotoEncoderClient: @unchecked Sendable {
         let residentBytes: Int?
         let dimensions: Int?
         let vector: [Float]?
+        let backend: String?
     }
 
     enum Request: Sendable {
@@ -188,7 +194,8 @@ final class PhotoEncoderClient: @unchecked Sendable {
                     loaded: event["loaded"] as? Bool,
                     residentBytes: event["resident_bytes"] as? Int,
                     dimensions: event["dimensions"] as? Int,
-                    vector: (event["vector"] as? [Double])?.map(Float.init)
+                    vector: (event["vector"] as? [Double])?.map(Float.init),
+                    backend: event["backend"] as? String
                 )
             default:
                 continue

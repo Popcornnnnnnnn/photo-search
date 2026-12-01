@@ -58,12 +58,34 @@ def parser() -> argparse.ArgumentParser:
     embedding.add_argument("--limit", type=int, default=100)
 
     commands.add_parser("encoder-serve", help="Serve query vectors to the app over stdio")
+    export_query = commands.add_parser(
+        "export-query-encoder",
+        help="Export a lightweight quantized MLX text-only query encoder from Qwen3-VL-Embedding-2B",
+    )
+    export_query.add_argument("--source", type=Path, help="Source Qwen3-VL-Embedding-2B directory")
+    export_query.add_argument("--output", type=Path, help="Output directory for the MLX text query encoder")
+    export_query.add_argument("--bits", type=int, default=6, help="Quantization bit width for linear layers (4, 5, 6, or 8)")
+    export_query.add_argument("--embed-bits", type=int, default=4, help="Quantization bit width for token embeddings (4, 5, 6, 8, or 16)")
+    export_query.add_argument("--group-size", type=int, default=64, help="Quantization group size (32, 64, or 128)")
+    export_query.add_argument("--verify", action="store_true", help="Verify cosine similarity against saved benchmark query vectors")
     commands.add_parser("chatgpt", help="Connect a ChatGPT plan account and test image understanding")
     commands.add_parser("stats", help="Show index counts")
     commands.add_parser("worker-run", help="Resume the unattended full-library worker")
     commands.add_parser("worker-status", help="Show unattended worker progress")
     commands.add_parser("network-recover", help="Repair the active private model connection")
     commands.add_parser("network-status", help="Show model connection recovery status")
+
+    push = commands.add_parser("sync-push", help="Publish a sanitized snapshot/delta to iCloud Drive")
+    push.add_argument("--sync-dir", type=Path, help="Override the iCloud Drive sync folder")
+    push.add_argument("--full-snapshot", action="store_true", help="Write a fresh compacted full snapshot")
+    push.add_argument("--backfill-cloud-ids", action="store_true", help="Map missing PHCloudIdentifier values before pushing")
+
+    pull = commands.add_parser("sync-pull", help="Apply synced snapshot/delta chunks into a reader database")
+    pull.add_argument("--sync-dir", type=Path, help="Override the iCloud Drive sync folder")
+    pull.add_argument("--no-resolve-photos", action="store_true", help="Skip resolving PHCloudIdentifier values against local Photos")
+
+    status_cmd = commands.add_parser("sync-status", help="Show local and iCloud Drive sync state")
+    status_cmd.add_argument("--sync-dir", type=Path, help="Override the iCloud Drive sync folder")
 
     prepare = commands.add_parser("benchmark-prepare", help="Prepare image/text embedding inputs")
     prepare.add_argument("directory")
@@ -162,6 +184,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "encoder-serve":
             return serve_encoder()
+        if args.command == "export-query-encoder":
+            from .mlx_query_encoder import (
+                DEFAULT_SOURCE_MODEL_DIR,
+                export_mlx_query_encoder,
+                verify_mlx_query_encoder,
+            )
+
+            summary = export_mlx_query_encoder(
+                source_dir=args.source or DEFAULT_SOURCE_MODEL_DIR,
+                output_dir=args.output,
+                bits=args.bits,
+                group_size=args.group_size,
+                embed_bits=args.embed_bits,
+            )
+            if args.verify:
+                summary["verification"] = verify_mlx_query_encoder(model_dir=Path(summary["output_dir"]))
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "stats":
             with Database() as db:
                 print(json.dumps(db.stats(), indent=2))
@@ -177,6 +217,45 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "network-status":
             print(json.dumps(load_network_status(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "sync-push":
+            from .sync_store import sync_push
+
+            with Database() as db:
+                print(
+                    json.dumps(
+                        sync_push(
+                            db,
+                            sync_dir=args.sync_dir,
+                            full_snapshot=args.full_snapshot,
+                            backfill_cloud_ids=args.backfill_cloud_ids,
+                        ),
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            return 0
+        if args.command == "sync-pull":
+            from .sync_store import sync_pull
+
+            with Database() as db:
+                print(
+                    json.dumps(
+                        sync_pull(
+                            db,
+                            sync_dir=args.sync_dir,
+                            resolve_photos=not args.no_resolve_photos,
+                        ),
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            return 0
+        if args.command == "sync-status":
+            from .sync_store import sync_status
+
+            with Database() as db:
+                print(json.dumps(sync_status(db, sync_dir=args.sync_dir), ensure_ascii=False, indent=2))
             return 0
         if args.command == "benchmark-prepare":
             cases = None

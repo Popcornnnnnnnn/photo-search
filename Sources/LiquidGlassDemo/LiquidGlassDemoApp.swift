@@ -58,7 +58,7 @@ struct LiquidGlassDemoApp: App {
         // no File ▸ New Window duplicates and `openWindow(id:)` from the tray
         // always brings the same window to front.
         Window("Photo Search", id: "main") {
-            ContentView(encoder: appDelegate.encoder)
+            ContentView(encoder: appDelegate.encoder, sync: appDelegate.sync)
                 // Room for the sidebars + a padded main column on all sides.
                 .frame(minWidth: 820, minHeight: 560)
                 // Keep an accessible window name; the native toolbar hides its
@@ -139,10 +139,12 @@ private struct TrayMenu: View {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let encoder = PhotoEncoderStore()
+    let sync = PhotoSyncStore()
     private var bridge: PhotoSearchBridgeServer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppLog.app.notice("Launched \(AppInfo.name, privacy: .public) \(AppInfo.versionString, privacy: .public)")
+        Task { await sync.pullIfNeeded() }
         let background = CommandLine.arguments.contains("--background")
             || ProcessInfo.processInfo.environment["PHOTO_SEARCH_BACKGROUND"] == "1"
         NSApp.setActivationPolicy(.regular)

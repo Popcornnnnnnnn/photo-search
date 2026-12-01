@@ -29,6 +29,8 @@ struct PhotoThumbnailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let path: String
+    let assetID: String?
+    let databasePath: String
     let contentMode: ContentMode
     let maxPixelSize: Int
     let animatesContentMode: Bool
@@ -38,10 +40,13 @@ struct PhotoThumbnailView: View {
     @State private var image: NSImage?
     @State private var failed = false
 
-    init(path: String, contentMode: ContentMode = .fill, maxPixelSize: Int = 720,
+    init(path: String, assetID: String? = nil, databasePath: String = PhotoSearchDatabase.path,
+         contentMode: ContentMode = .fill, maxPixelSize: Int = 720,
          animatesContentMode: Bool = false, rotationDegrees: Double? = nil,
          onDisplayed: (() -> Void)? = nil) {
         self.path = path
+        self.assetID = assetID
+        self.databasePath = databasePath
         self.contentMode = contentMode
         self.maxPixelSize = maxPixelSize
         self.animatesContentMode = animatesContentMode
@@ -87,9 +92,10 @@ struct PhotoThumbnailView: View {
                 }
             }
         }
-        .task(id: "\(path)|\(maxPixelSize)") {
+        .task(id: "\(path)|\(assetID ?? "")|\(maxPixelSize)") {
             failed = false
-            let cacheKey = "\(path)|\(maxPixelSize)"
+            let cacheIdentity = !path.isEmpty ? path : (assetID ?? "")
+            let cacheKey = "\(cacheIdentity)|\(maxPixelSize)"
             if let cached = Self.cache.image(for: cacheKey) {
                 image = cached
                 return
@@ -97,8 +103,30 @@ struct PhotoThumbnailView: View {
 
             image = nil
             do {
+                let effectivePath: String?
+                if !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+                    effectivePath = path
+                } else if let assetID {
+                    let dbPath = databasePath
+                    let localID = try? await photoSearchBackground(priority: .utility) {
+                        try? PhotoOriginal.identifier(for: assetID, databasePath: dbPath)
+                    }
+                    effectivePath = await PhotoPreviewCache.ensurePreview(
+                        assetID: assetID,
+                        storedPath: path,
+                        sourceIdentifier: localID,
+                        maxPixelSize: max(maxPixelSize, 1200)
+                    )
+                } else {
+                    effectivePath = nil
+                }
+                guard !Task.isCancelled else { return }
+                guard let effectivePath else {
+                    failed = true
+                    return
+                }
                 let loaded = try await photoSearchBackground(priority: .utility) {
-                    Self.loadThumbnail(path: path, maxPixelSize: maxPixelSize)
+                    Self.loadThumbnail(path: effectivePath, maxPixelSize: maxPixelSize)
                 }
                 guard !Task.isCancelled else { return }
                 failed = loaded == nil
@@ -165,11 +193,9 @@ private struct RotatingFitEffect: AnimatableModifier {
     }
 
     func body(content: Content) -> some View {
-        let radians: Double = degrees * .pi / 180
-        let cosine: Double = cos(radians)
-        let sine: Double = sin(radians)
-        let width = abs(imageSize.width * CGFloat(cosine)) + abs(imageSize.height * CGFloat(sine))
-        let height = abs(imageSize.width * CGFloat(sine)) + abs(imageSize.height * CGFloat(cosine))
+        let radians = degrees * .pi / 180
+        let width = abs(imageSize.width * cos(radians)) + abs(imageSize.height * sin(radians))
+        let height = abs(imageSize.width * sin(radians)) + abs(imageSize.height * cos(radians))
         let fit = min(canvasSize.width / max(width, 1), canvasSize.height / max(height, 1))
 
         content

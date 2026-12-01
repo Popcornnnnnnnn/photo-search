@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS assets (
     height INTEGER,
     metadata_json TEXT NOT NULL,
     imported_at TEXT NOT NULL,
-    is_available INTEGER NOT NULL DEFAULT 1
+    is_available INTEGER NOT NULL DEFAULT 1,
+    cloud_identifier TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS assets_sha256_idx ON assets(sha256);
@@ -97,6 +98,17 @@ CREATE TABLE IF NOT EXISTS processing_skips (
     created_at TEXT NOT NULL,
     PRIMARY KEY(asset_id, stage)
 );
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_published (
+    asset_id TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    seq INTEGER NOT NULL
+);
 """
 
 
@@ -137,7 +149,7 @@ class Database:
 
     def _migrate(self) -> None:
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        if version >= 2:
+        if version >= 3:
             return
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
@@ -172,7 +184,18 @@ class Database:
                 self.conn.execute(
                     "INSERT INTO search_fts(asset_id, search_text) SELECT asset_id, search_text FROM search_docs"
                 )
-            self.conn.execute("PRAGMA user_version=2")
+            if version < 3:
+                columns = {row[1] for row in self.conn.execute("PRAGMA table_info(assets)")}
+                if "cloud_identifier" not in columns:
+                    self.conn.execute("ALTER TABLE assets ADD COLUMN cloud_identifier TEXT NOT NULL DEFAULT ''")
+                self.conn.execute("CREATE INDEX IF NOT EXISTS assets_cloud_id_idx ON assets(cloud_identifier)")
+                self.conn.execute(
+                    "CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                )
+                self.conn.execute(
+                    "CREATE TABLE IF NOT EXISTS sync_published (asset_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, seq INTEGER NOT NULL)"
+                )
+            self.conn.execute("PRAGMA user_version=3")
 
     def close(self) -> None:
         self.conn.close()
@@ -227,8 +250,9 @@ class Database:
                 """
                 INSERT INTO assets(
                     id, source_kind, source_identifier, file_path, thumbnail_path,
-                    sha256, filename, captured_at, width, height, metadata_json, imported_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    sha256, filename, captured_at, width, height, metadata_json, imported_at,
+                    cloud_identifier
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     source_kind=CASE
                         WHEN assets.source_kind='apple-photos-full' THEN assets.source_kind
@@ -243,14 +267,18 @@ class Database:
                     width=excluded.width,
                     height=excluded.height,
                     metadata_json=excluded.metadata_json,
-                    is_available=1
+                    is_available=1,
+                    cloud_identifier=CASE
+                        WHEN excluded.cloud_identifier != '' THEN excluded.cloud_identifier
+                        ELSE assets.cloud_identifier
+                    END
                 """,
                 (
                     asset["id"], asset["source_kind"], asset["source_identifier"],
                     asset["file_path"], asset["thumbnail_path"], asset["sha256"],
                     asset["filename"], asset.get("captured_at"), asset.get("width"),
                     asset.get("height"), json.dumps(asset.get("metadata", {}), ensure_ascii=False),
-                    now_iso(),
+                    now_iso(), asset.get("cloud_identifier") or "",
                 ),
             )
         if previous and not changed and self.active_artifact(asset["id"], "annotation") and (
@@ -763,3 +791,57 @@ class Database:
         ).fetchone()[0])
         return {"assets": assets, "ocr": ocr, "annotated": annotated, "skipped": skipped,
                 "videos_annotated": videos_annotated}
+
+    def get_sync_state(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM sync_state WHERE key=?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_sync_state(self, key: str, value: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO sync_state(key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (key, value),
+            )
+
+    def update_cloud_identifiers(self, mappings: dict[str, str]) -> int:
+        if not mappings:
+            return 0
+        updated = 0
+        items = [(cloud_id, local_id) for local_id, cloud_id in mappings.items() if local_id and cloud_id]
+        with self.transaction() as conn:
+            for start in range(0, len(items), 500):
+                chunk = items[start:start + 500]
+                cursor = conn.executemany(
+                    """
+                    UPDATE assets SET cloud_identifier=?
+                    WHERE source_identifier=? AND source_kind IN ('apple-photos','apple-photos-full','apple-photos-benchmark')
+                      AND is_available=1 AND cloud_identifier != ?
+                    """,
+                    [(cloud_id, local_id, cloud_id) for cloud_id, local_id in chunk],
+                )
+                if cursor.rowcount > 0:
+                    updated += cursor.rowcount
+        return updated
+
+    def update_local_identifiers_by_cloud_id(self, mappings: dict[str, str]) -> int:
+        if not mappings:
+            return 0
+        updated = 0
+        items = [(local_id, cloud_id) for cloud_id, local_id in mappings.items() if cloud_id and local_id]
+        with self.transaction() as conn:
+            for start in range(0, len(items), 500):
+                chunk = items[start:start + 500]
+                cursor = conn.executemany(
+                    """
+                    UPDATE assets SET source_identifier=?
+                    WHERE cloud_identifier=? AND source_kind IN ('apple-photos','apple-photos-full','apple-photos-benchmark')
+                      AND is_available=1 AND source_identifier != ?
+                    """,
+                    [(local_id, cloud_id, local_id) for local_id, cloud_id in chunk],
+                )
+                if cursor.rowcount > 0:
+                    updated += cursor.rowcount
+        return updated

@@ -30,6 +30,7 @@ struct ContentView: View {
     @State private var connection = PhotoConnectionStore()
     @State private var indexActivity = PhotoIndexActivityStore()
     @State private var encoder: PhotoEncoderStore
+    @State private var sync: PhotoSyncStore
     @State private var nativeIndexer = NativeIndexerStore()
     @State private var landingQuery = ""
     @State private var hasEnteredSearch = false
@@ -47,13 +48,15 @@ struct ContentView: View {
          showsPointerEffects: Bool = true,
          startsInLibrary: Bool = false,
          opensSettingsSection: SettingsSection? = nil,
-         encoder: PhotoEncoderStore? = nil) {
+         encoder: PhotoEncoderStore? = nil,
+         sync: PhotoSyncStore? = nil) {
         self.backdrop = backdrop
         self.card = card
         self.windowMaterial = windowMaterial
         self.showsPointerEffects = showsPointerEffects
         _hasEnteredSearch = State(initialValue: startsInLibrary)
         _encoder = State(initialValue: encoder ?? PhotoEncoderStore())
+        _sync = State(initialValue: sync ?? PhotoSyncStore())
         let initialState = UIState(showsOnboarding: showsOnboarding)
         if let opensSettingsSection {
             initialState.settingsSection = opensSettingsSection
@@ -78,7 +81,7 @@ struct ContentView: View {
             .overlay {
                 if ui.showSettings {
                     SettingsModal(model: model, ui: ui, a11y: a11y, history: searchHistory,
-                                  encoder: encoder, indexActivity: indexActivity) { entry in
+                                  encoder: encoder, indexActivity: indexActivity, sync: sync) { entry in
                         ui.showSettings = false
                         beginSearch(entry.query, section: entry.section)
                     }
@@ -158,7 +161,10 @@ struct ContentView: View {
                 }
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { Task { await connection.refresh() } }
+                if phase == .active {
+                    Task { await connection.refresh() }
+                    Task { await sync.pullIfNeeded() }
+                }
             }
             .onChange(of: store.isLoading) { _, loading in
                 if !loading { completeLibraryJump() }
@@ -167,11 +173,23 @@ struct ContentView: View {
                 if !isPresented { Task { await connection.refresh() } }
             }
             .task {
+                let store = store
+                let connection = connection
+                let indexActivity = indexActivity
+                sync.onDidApplyChanges = { [weak store, weak connection, weak indexActivity] in
+                    Task {
+                        await store?.refreshIfChanged()
+                        await connection?.refresh()
+                        await indexActivity?.refresh()
+                    }
+                }
                 await indexActivity.refresh()
+                await sync.pullIfNeeded()
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(10))
                     guard !Task.isCancelled else { return }
                     await indexActivity.refresh()
+                    await sync.pullIfNeeded()
                     if scenePhase == .active && hasEnteredSearch && !randomBrowsePresented && !photoReviewPresented {
                         await store.refreshIfChanged()
                     }

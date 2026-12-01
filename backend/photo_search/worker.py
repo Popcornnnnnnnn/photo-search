@@ -25,6 +25,7 @@ from .local_model import ensure_local_model, uses_lm_studio
 from .sources import import_photos_manifest
 from .embedding_worker import load_embedding_status, pending_embedding_count, run_embedding_batch
 from .embeddings import embedding_count
+from .sync_store import publish_sync_if_enabled
 
 
 LOCK_PATH = APP_HOME / "worker.lock"
@@ -150,6 +151,18 @@ def select_processing_provider(preferred: ModelProvider, fallback: ModelProvider
         return fallback
 
 
+def _record_worker_sync(db: Database, state: dict[str, Any]) -> None:
+    try:
+        summary = publish_sync_if_enabled(db)
+    except Exception as error:
+        state["sync_error"] = f"{type(error).__name__}: {error}"
+        return
+    if summary is not None:
+        state.pop("sync_error", None)
+        state["sync_status"] = summary.get("status")
+        state["sync_seq"] = summary.get("seq")
+
+
 def run_full_library_worker() -> dict[str, Any]:
     ensure_app_dirs()
     with LOCK_PATH.open("a+") as lock:
@@ -227,6 +240,8 @@ def run_full_library_worker() -> dict[str, Any]:
             # when deletions leave no new vectors for the encoder to process.
             with Database() as db:
                 embedded = embedding_count(db, source_kind="apple-photos-full")
+                if not pending:
+                    _record_worker_sync(db, state)
             state.update(embeddings=visual.get("status"), embedded=embedded,
                          embedding_pending=pending_embedding_count(), embedding_error=visual.get("error"))
 
@@ -290,6 +305,7 @@ def run_full_library_worker() -> dict[str, Any]:
                     provider,
                     source_kinds=PHOTO_SOURCE_KINDS,
                 )
+                _record_worker_sync(db, state)
 
             complete = not pending and state.get("embedding_pending") == 0 and not state.get("embedding_error")
             completed_status = "complete_with_errors" if counts["skipped"] else "complete"
