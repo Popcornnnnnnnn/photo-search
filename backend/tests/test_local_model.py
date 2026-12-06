@@ -302,15 +302,17 @@ class LocalModelTests(unittest.TestCase):
             kick_mock.assert_called_once()
 
             # Stop outside overnight window returns to 'auto' (preserves overnight schedule) and unloads model.
-            with patch('photo_search.worker.indexing_window_decision', return_value=(False, 'Outside overnight window.')):
+            with patch('photo_search.worker.in_time_window', return_value=False), \
+                 patch('photo_search.worker.indexing_window_decision', return_value=(False, 'Outside overnight window.')):
                 stopped_day = stop_indexing_now()
             self.assertEqual(stopped_day['override'], 'auto')
             self.assertEqual(stopped_day['stage'], 'scheduled_overnight')
             stop_mock.assert_called_once()
             unload_mock.assert_called_once_with(self.provider)
 
-            # Stop inside overnight window sets 'paused' so launchd does not reload 60s later.
-            with patch('photo_search.worker.indexing_window_decision', return_value=(True, 'Overnight window active.')):
+            # Stop inside overnight window sets 'paused' even when active/on battery so launchd won't reload.
+            with patch('photo_search.worker.in_time_window', return_value=True), \
+                 patch('photo_search.worker.indexing_window_decision', return_value=(False, 'Mac is active.')):
                 stopped_night = stop_indexing_now()
             self.assertEqual(stopped_night['override'], 'paused')
             self.assertEqual(stopped_night['stage'], 'paused_manual')

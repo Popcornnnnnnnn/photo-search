@@ -36,6 +36,7 @@ export default function Command() {
   const prefs = getPreferenceValues<ExtensionPreferences>();
   const [env, setEnv] = useState<EnvironmentStatus | null>(null);
   const [indexing, setIndexing] = useState<BridgeIndexingStatus | null>(null);
+  const [indexingLoaded, setIndexingLoaded] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
 
   const ensureBridge = useCallback(
@@ -59,9 +60,12 @@ export default function Command() {
           setIndexing(idx.ok ? (idx.indexing ?? null) : null);
         } catch {
           setIndexing(null);
+        } finally {
+          setIndexingLoaded(true);
         }
       } else {
         setIndexing(null);
+        setIndexingLoaded(true);
       }
     } finally {
       setIsLoading(false);
@@ -256,7 +260,11 @@ export default function Command() {
     return () => clearInterval(timer);
   }, [isIndexingActive, env?.socketReachable]);
 
-  let indexingLabel = env?.socketReachable ? "Checking…" : "Bridge Offline";
+  let indexingLabel = env?.socketReachable
+    ? indexingLoaded
+      ? "Unavailable"
+      : "Checking…"
+    : "Bridge Offline";
   let indexingColor = Color.SecondaryText;
   if (indexing) {
     if (indexing.stage === "loading_model" && indexing.status === "running") {
@@ -511,19 +519,6 @@ export default function Command() {
                     title="Load Model & Start Indexing Now"
                     icon={Icon.Play}
                     onAction={() => void handleStartIndexing()}
-                  />
-                ) : null}
-                {isIndexingActive && env?.appInstalled ? (
-                  <Action
-                    title="Load Model & Start Indexing Now"
-                    icon={Icon.Play}
-                    onAction={() => void handleStartIndexing()}
-                  />
-                ) : env?.appInstalled ? (
-                  <Action
-                    title="Stop & Unload Indexing"
-                    icon={Icon.Stop}
-                    onAction={() => void handleStopIndexing()}
                   />
                 ) : null}
                 {indexing?.override === "paused" && env?.appInstalled ? (

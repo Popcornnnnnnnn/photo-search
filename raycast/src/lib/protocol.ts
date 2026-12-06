@@ -530,7 +530,7 @@ export async function stopIndexingNow(
   return sendSocketRequest(
     socketPath,
     { op: "indexing-stop" },
-    { timeoutMs: 45000, signal },
+    { timeoutMs: 60000, signal },
   );
 }
 

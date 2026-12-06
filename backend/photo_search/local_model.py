@@ -57,7 +57,7 @@ def save_indexing_override(mode: str) -> str:
         "mode": normalized,
         "updated_at": datetime.now().astimezone().isoformat(),
     }
-    temporary = path.with_suffix(".tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     os.chmod(temporary, 0o600)
     os.replace(temporary, path)

@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -12,6 +13,7 @@ from typing import Any
 
 from .config import (
     APP_HOME,
+    DATABASE_PATH,
     IMPORT_DIR,
     SKIP_RETRY_HOURS,
     WORKER_BATCH_SIZE,
@@ -26,8 +28,8 @@ from .qwen import ModelProviderError, QwenClient
 from .providers import ModelProvider, load_fallback_provider, load_indexing_schedule, load_provider
 from .local_model import (
     ensure_local_model,
+    in_time_window,
     indexing_window_decision,
-    is_local_model_loaded,
     load_indexing_override,
     local_model_state,
     save_indexing_override,
@@ -72,7 +74,7 @@ def write_worker_status(state: dict[str, Any]) -> None:
     with _STATUS_LOCK:
         ensure_app_dirs()
         payload = {**state, "updated_at": now_iso()}
-        temporary = WORKER_STATUS_PATH.with_suffix(".tmp")
+        temporary = WORKER_STATUS_PATH.with_name(f"{WORKER_STATUS_PATH.name}.{os.getpid()}.tmp")
         temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.chmod(temporary, 0o600)
         os.replace(temporary, WORKER_STATUS_PATH)
@@ -187,25 +189,26 @@ def run_full_library_worker() -> dict[str, Any]:
 
         state = load_worker_status()
         provider = load_provider()
-        if load_indexing_override() == "paused":
-            if uses_lm_studio(provider):
-                unload_local_model(provider)
-            state.update(
-                status="waiting",
-                stage="paused_manual",
-                message="Indexing is paused manually. Start Indexing Now to resume.",
-            )
-            state.pop("overnight_defer_reason", None)
-            write_worker_status(state)
-            return state
-
-        PID_PATH.write_text(f"{os.getpid()}\n", encoding="utf-8")
-        os.chmod(PID_PATH, 0o600)
         state.setdefault("started_at", now_iso())
         state.pop("last_error", None)
         state.pop("next_retry_at", None)
         stop_heartbeat = start_heartbeat(state)
         try:
+            PID_PATH.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            os.chmod(PID_PATH, 0o600)
+            if load_indexing_override() == "paused":
+                if uses_lm_studio(provider) and local_model_state(provider) != "unloaded":
+                    unload_local_model(provider)
+                with Database() as db:
+                    _record_worker_sync(db, state)
+                state.update(
+                    status="waiting",
+                    stage="paused_manual",
+                    message="Indexing is paused manually. Start Indexing Now to resume.",
+                )
+                state.pop("overnight_defer_reason", None)
+                write_worker_status(state)
+                return state
             if sync_due(state):
                 state.update(status="running", stage="syncing", message="Checking Apple Photos for changed or deleted photos and videos.")
                 write_worker_status(state)
@@ -264,12 +267,11 @@ def run_full_library_worker() -> dict[str, Any]:
             write_worker_status(state)
 
             visual = load_embedding_status()
-            # Match the library denominator and refresh after every sync, even
-            # when deletions leave no new vectors for the encoder to process.
+            # Match the library denominator and publish newly imported/embedded
+            # changes to reader Macs before any annotation defer/early-return.
             with Database() as db:
                 embedded = embedding_count(db, source_kind="apple-photos-full")
-                if not pending:
-                    _record_worker_sync(db, state)
+                _record_worker_sync(db, state)
             state.update(embeddings=visual.get("status"), embedded=embedded,
                          embedding_pending=pending_embedding_count(), embedding_error=visual.get("error"))
 
@@ -414,6 +416,9 @@ def _is_worker_lock_held() -> bool:
 
 
 def _stop_running_worker_process(timeout: float = 3.0) -> bool:
+    if not _is_worker_lock_held():
+        PID_PATH.unlink(missing_ok=True)
+        return False
     if not PID_PATH.is_file():
         return False
     try:
@@ -425,21 +430,29 @@ def _stop_running_worker_process(timeout: float = 3.0) -> bool:
         return False
     try:
         ps = subprocess.run(
-            ["/bin/ps", "-p", str(pid), "-o", "command="],
+            ["/bin/ps", "-p", str(pid), "-o", "uid=,args="],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         )
-        command = ps.stdout.strip()
-        if ps.returncode != 0 or "photo-search" not in command:
+        line = ps.stdout.strip()
+        if ps.returncode != 0 or not line:
             PID_PATH.unlink(missing_ok=True)
             return False
-    except (OSError, subprocess.SubprocessError):
+        parts = line.split(None, 1)
+        if len(parts) != 2 or int(parts[0]) != os.getuid():
+            PID_PATH.unlink(missing_ok=True)
+            return False
+        command = parts[1]
+        if "photo-search" not in command or "worker-run" not in command:
+            PID_PATH.unlink(missing_ok=True)
+            return False
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
     try:
-        subprocess.run(["/usr/bin/pkill", "-TERM", "-P", str(pid)], check=False, timeout=5)
+        subprocess.run(["/usr/bin/pkill", "-TERM", "-u", str(os.getuid()), "-P", str(pid)], check=False, timeout=5)
         os.kill(pid, signal.SIGTERM)
     except (OSError, subprocess.SubprocessError):
         PID_PATH.unlink(missing_ok=True)
@@ -455,7 +468,7 @@ def _stop_running_worker_process(timeout: float = 3.0) -> bool:
         time.sleep(0.1)
 
     try:
-        subprocess.run(["/usr/bin/pkill", "-KILL", "-P", str(pid)], check=False, timeout=5)
+        subprocess.run(["/usr/bin/pkill", "-KILL", "-u", str(os.getuid()), "-P", str(pid)], check=False, timeout=5)
         os.kill(pid, signal.SIGKILL)
     except (OSError, subprocess.SubprocessError):
         pass
@@ -478,18 +491,35 @@ def _kickstart_worker_agent() -> bool:
 
 
 def _read_sync_role() -> str:
+    if not DATABASE_PATH.is_file():
+        return "none"
     try:
-        with Database() as db:
-            row = db.conn.execute(
+        conn = sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True, timeout=0.5)
+        try:
+            row = conn.execute(
                 "SELECT value FROM sync_state WHERE key = 'sync_role'"
             ).fetchone()
             if row and row[0]:
                 role = str(row[0]).strip().lower()
                 if role in {"writer", "reader", "none"}:
                     return role
-    except Exception:
+        finally:
+            conn.close()
+    except sqlite3.Error:
         pass
     return "none"
+
+
+def _is_recent_timestamp(value: Any, max_age_seconds: float = 20.0) -> bool:
+    if not value:
+        return False
+    try:
+        ts = datetime.fromisoformat(str(value))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - ts).total_seconds() <= max_age_seconds
+    except ValueError:
+        return False
 
 
 def indexing_control_status() -> dict[str, Any]:
@@ -509,8 +539,9 @@ def indexing_control_status() -> dict[str, Any]:
     pending = int(worker.get("pending") or 0)
     stage = str(worker.get("stage") or "idle")
     status = str(worker.get("status") or "not_started")
-    if not worker_running and status == "running" and stage != "loading_model":
-        status = "waiting"
+    if not worker_running and status == "running":
+        if stage != "loading_model" or not _is_recent_timestamp(worker.get("updated_at")):
+            status = "waiting"
 
     return {
         "sync_role": sync_role,
@@ -549,25 +580,32 @@ def start_indexing_now() -> dict[str, Any]:
 
     is_local = uses_lm_studio(provider)
     currently_loaded = local_model_state(provider) == "loaded" if is_local else False
-    if not _is_worker_lock_held():
+    already_running = _is_worker_lock_held()
+    kickstarted = True if already_running else _kickstart_worker_agent()
+    if not already_running:
         state = load_worker_status()
         state.pop("overnight_defer_reason", None)
         state.pop("last_error", None)
-        state.update(
-            status="running",
-            stage="loading_model" if (is_local and not currently_loaded) else "indexing",
-            message=(
-                f"Loading {provider.model} locally and starting indexing…"
-                if (is_local and not currently_loaded)
-                else f"Starting indexing with {provider.name}…"
-            ),
-            provider_id=provider.id,
-            provider_name=provider.name,
-            provider_model=provider.model,
-        )
-        write_worker_status(state)
+        if kickstarted:
+            state.update(
+                status="running",
+                stage="loading_model" if (is_local and not currently_loaded) else "indexing",
+                message=(
+                    f"Loading {provider.model} locally and starting indexing…"
+                    if (is_local and not currently_loaded)
+                    else f"Starting indexing with {provider.name}…"
+                ),
+                provider_id=provider.id,
+                provider_name=provider.name,
+                provider_model=provider.model,
+            )
+            write_worker_status(state)
+        else:
+            save_indexing_override("auto")
+            raise RuntimeError(
+                "Background worker LaunchAgent is not loaded. Run backend/scripts/install_background_services.sh first."
+            )
 
-    _kickstart_worker_agent()
     return indexing_control_status()
 
 
@@ -580,12 +618,17 @@ def stop_indexing_now() -> dict[str, Any]:
     ensure_app_dirs()
     provider = load_provider()
     schedule = load_indexing_schedule()
-    schedule_allows_now, reason = indexing_window_decision(schedule, override="auto")
+    _, reason = indexing_window_decision(schedule, override="auto")
+    inside_schedule_window = (
+        not schedule.overnight_only
+        or in_time_window(datetime.now().hour, schedule.start_hour, schedule.end_hour)
+    )
 
-    # Outside the overnight window, reverting to 'auto' stops indexing now while
-    # preserving tonight's scheduled run. Inside the window (or anytime mode),
-    # set 'paused' so launchd's 60s timer does not immediately reload the model.
-    target_override = "paused" if schedule_allows_now else "auto"
+    # Outside the overnight hours, reverting to 'auto' stops indexing now while
+    # preserving tonight's scheduled run. Inside the window (even if currently
+    # active/on battery) or in anytime mode, set 'paused' so launchd won't
+    # resume once idle.
+    target_override = "paused" if inside_schedule_window else "auto"
     save_indexing_override(target_override)
     _stop_running_worker_process()
 
