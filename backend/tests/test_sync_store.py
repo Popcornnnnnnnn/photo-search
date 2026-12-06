@@ -65,8 +65,8 @@ class SyncStoreTests(unittest.TestCase):
                 "source_kind": "apple-photos-full",
                 "source_identifier": local_id,
                 "cloud_identifier": cloud_id,
-                "file_path": f"/Users/forge/Library/Application Support/PhotoSearch/imports/{asset_id}.jpg",
-                "thumbnail_path": f"/Users/forge/Library/Application Support/PhotoSearch/imports/{asset_id}.jpg",
+                "file_path": f"/Users/example/Library/Application Support/PhotoSearch/imports/{asset_id}.jpg",
+                "thumbnail_path": f"/Users/example/Library/Application Support/PhotoSearch/imports/{asset_id}.jpg",
                 "sha256": digest,
                 "filename": f"{asset_id}.jpg",
                 "captured_at": "2026-11-28T10:00:00Z",
@@ -78,7 +78,7 @@ class SyncStoreTests(unittest.TestCase):
                     "preprocess_version": "photos-thumbnail-1600-v1",
                     "preview_mtime_ns": 123456,
                     "preview_size": 99999,
-                    "original_path": "/Users/forge/secret/orig.jpg",
+                    "original_path": "/Users/example/secret/orig.jpg",
                 },
             }
         )
@@ -176,7 +176,7 @@ class SyncStoreTests(unittest.TestCase):
             caption="夜色下湖边亮灯建筑倒影",
             ocr_text="湖边民宿",
             cloud_id="",
-            local_id="FORGE-LOCAL-1",
+            local_id="WRITER-LOCAL-1",
             vec_axis=0,
         )
 
@@ -184,7 +184,7 @@ class SyncStoreTests(unittest.TestCase):
             self.writer_db,
             sync_dir=self.sync_dir,
             backfill_cloud_ids=True,
-            mapper=lambda ids: {"FORGE-LOCAL-1": "CLOUD-UUID-1"},
+            mapper=lambda ids: {"WRITER-LOCAL-1": "CLOUD-UUID-1"},
         )
         self.assertEqual(push_res["status"], "pushed_snapshot")
         self.assertEqual(push_res["seq"], 1)
@@ -192,8 +192,8 @@ class SyncStoreTests(unittest.TestCase):
         # Verify no machine-local paths or local Photos IDs leaked into the chunk.
         chunk_file = self.sync_dir / push_res["chunk_path"]
         raw_text = gzip.open(chunk_file, "rt", encoding="utf-8").read()
-        self.assertNotIn("/Users/forge", raw_text)
-        self.assertNotIn("FORGE-LOCAL-1", raw_text)
+        self.assertNotIn("/Users/example", raw_text)
+        self.assertNotIn("WRITER-LOCAL-1", raw_text)
         self.assertNotIn("preview_mtime_ns", raw_text)
         self.assertNotIn("original_path", raw_text)
         self.assertIn("CLOUD-UUID-1", raw_text)
@@ -205,7 +205,7 @@ class SyncStoreTests(unittest.TestCase):
         pull_res = sync_pull(
             self.reader_db,
             sync_dir=self.sync_dir,
-            resolver=lambda cids: {"CLOUD-UUID-1": "EMBER-LOCAL-1"},
+            resolver=lambda cids: {"CLOUD-UUID-1": "READER-LOCAL-1"},
         )
         self.assertEqual(pull_res["status"], "pulled")
         self.assertEqual(pull_res["upserts"], 1)
@@ -214,7 +214,7 @@ class SyncStoreTests(unittest.TestCase):
         self.assertEqual(reader_row["file_path"], "")
         self.assertEqual(reader_row["thumbnail_path"], "")
         self.assertEqual(reader_row["cloud_identifier"], "CLOUD-UUID-1")
-        self.assertEqual(reader_row["source_identifier"], "EMBER-LOCAL-1")
+        self.assertEqual(reader_row["source_identifier"], "READER-LOCAL-1")
 
         # Lexical FTS5 search works on rebuilt reader DB.
         lex = search(self.reader_db, "湖边民宿", expand=False, hybrid=False)

@@ -181,13 +181,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if PhotoSearchBridgeLock.isHeld(forSocketPath: socketPath) {
             // A headless bridge daemon is running (e.g., started by Raycast).
             // Hand off ownership off the main thread so the window opens immediately.
-            bridgeStartTask = Task.detached(priority: .utility) { [weak self] in
-                PhotoSearchBridge.requestDaemonHandoff(socketPath: socketPath)
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    guard let self, !Task.isCancelled else { return }
-                    self.bindAppBridgeServer(socketPath: socketPath)
-                }
+            bridgeStartTask = Task { @MainActor [weak self] in
+                _ = await Task.detached(priority: .utility) {
+                    PhotoSearchBridge.requestDaemonHandoff(socketPath: socketPath)
+                }.value
+                guard let self, !Task.isCancelled else { return }
+                self.bindAppBridgeServer(socketPath: socketPath)
             }
         } else {
             bindAppBridgeServer(socketPath: socketPath)

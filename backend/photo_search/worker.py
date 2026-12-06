@@ -199,8 +199,6 @@ def run_full_library_worker() -> dict[str, Any]:
             if load_indexing_override() == "paused":
                 if uses_lm_studio(provider) and local_model_state(provider) != "unloaded":
                     unload_local_model(provider)
-                with Database() as db:
-                    _record_worker_sync(db, state)
                 state.update(
                     status="waiting",
                     stage="paused_manual",

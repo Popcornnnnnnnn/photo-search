@@ -6,12 +6,23 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import mlx.core as mx
-from mlx.utils import tree_flatten
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
-from tokenizers.pre_tokenizers import Whitespace
-from tokenizers.processors import TemplateProcessing
+try:
+    import mlx.core as mx
+    from mlx.utils import tree_flatten
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from tokenizers.processors import TemplateProcessing
+
+    _HAS_MLX_DEPS = True
+except ImportError:
+    mx = None
+    tree_flatten = None
+    Tokenizer = None
+    WordLevel = None
+    Whitespace = None
+    TemplateProcessing = None
+    _HAS_MLX_DEPS = False
 
 from photo_search import embeddings, mlx_query_encoder
 from photo_search.embeddings import (
@@ -102,22 +113,24 @@ class MLXQueryEncoderTests(unittest.TestCase):
                 "bits": 6,
             }
             (model_dir / "manifest.json").write_text(json.dumps(valid_manifest), encoding="utf-8")
-            self.assertTrue(mlx_query_encoder.is_available(model_dir))
-            self.assertEqual(mlx_query_encoder.active_backend_name(model_dir), "mlx-text-6bit")
+            with patch.object(mlx_query_encoder.importlib.util, "find_spec", return_value=object()):
+                self.assertTrue(mlx_query_encoder.is_available(model_dir))
+                self.assertEqual(mlx_query_encoder.active_backend_name(model_dir), "mlx-text-6bit")
 
-            for field, bad_value in [
-                ("format", "old-format"),
-                ("model_revision", "wrong-rev"),
-                ("dimensions", 1024),
-            ]:
-                bad = {**valid_manifest, field: bad_value}
-                (model_dir / "manifest.json").write_text(json.dumps(bad), encoding="utf-8")
+                for field, bad_value in [
+                    ("format", "old-format"),
+                    ("model_revision", "wrong-rev"),
+                    ("dimensions", 1024),
+                ]:
+                    bad = {**valid_manifest, field: bad_value}
+                    (model_dir / "manifest.json").write_text(json.dumps(bad), encoding="utf-8")
+                    self.assertFalse(mlx_query_encoder.is_available(model_dir))
+
+                (model_dir / "tokenizer.json").unlink()
+                (model_dir / "manifest.json").write_text(json.dumps(valid_manifest), encoding="utf-8")
                 self.assertFalse(mlx_query_encoder.is_available(model_dir))
 
-            (model_dir / "tokenizer.json").unlink()
-            (model_dir / "manifest.json").write_text(json.dumps(valid_manifest), encoding="utf-8")
-            self.assertFalse(mlx_query_encoder.is_available(model_dir))
-
+    @unittest.skipUnless(_HAS_MLX_DEPS, "mlx and tokenizers are optional runtime dependencies")
     def test_synthetic_export_quantize_load_embed_and_offload_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

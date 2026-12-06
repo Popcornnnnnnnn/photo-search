@@ -1,6 +1,6 @@
 """Append-only iCloud Drive sync store for cross-Mac Photo Search libraries.
 
-Forge (writer) publishes immutable, SHA-256-verified gzipped NDJSON snapshots
+The primary Mac (writer) publishes immutable, SHA-256-verified gzipped NDJSON snapshots
 and incremental deltas into an iCloud Drive folder (`PhotoSearchSync/`),
 stripping all machine-local paths (`file_path`, `thumbnail_path`) and local
 Photos identifiers (`PHAsset.localIdentifier`) in favor of `PHCloudIdentifier`.
