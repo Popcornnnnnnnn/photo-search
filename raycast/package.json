@@ -43,7 +43,7 @@
       "name": "visual-search-status",
       "title": "Visual Search Status",
       "subtitle": "Photo Search",
-      "description": "Check index coverage and manage the local visual search model in RAM",
+      "description": "Check index coverage, start/stop background indexing, and manage local AI models in RAM",
       "mode": "view"
     }
   ],
@@ -51,7 +51,7 @@
     {
       "name": "searchMode",
       "title": "Search Mode",
-      "description": "Hybrid shows instant text/OCR hits first and reranks with local visual AI via the running Photo Search app.",
+      "description": "Hybrid shows instant text/OCR hits first and reranks with local visual AI via the headless Photo Search bridge.",
       "type": "dropdown",
       "required": true,
       "default": "hybrid",
@@ -98,10 +98,10 @@
     },
     {
       "name": "autoStartCompanion",
-      "title": "Auto-Start Photo Search in Background",
-      "description": "Launch Photo Search silently in the background when hybrid visual search is needed.",
+      "title": "Auto-Start Background Search Bridge",
+      "description": "Start a headless background search bridge for hybrid visual search without launching Photo Search.app.",
       "type": "checkbox",
-      "label": "Start Photo Search silently for hybrid visual search",
+      "label": "Start headless search bridge automatically",
       "required": false,
       "default": true
     },

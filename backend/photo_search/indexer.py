@@ -68,6 +68,7 @@ def index_assets(
     pending_only: bool = False,
     provider: ModelProvider | None = None,
     progress: Callable[[str], None] = print,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, int]:
     provider = provider or load_provider()
     client = QwenClient(provider)
@@ -90,6 +91,8 @@ def index_assets(
         if limit is not None:
             assets = assets[:limit]
     for asset in assets:
+        if should_stop is not None and should_stop():
+            break
         stats["visited"] += 1
         asset_id = asset["id"]
         image_path = Path(asset["file_path"])

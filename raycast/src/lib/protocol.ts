@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -313,19 +313,33 @@ export async function startCompanionInBackground(
   socketPath = defaultSocketPath(),
   signal?: AbortSignal,
 ): Promise<boolean> {
-  const resolvedApp = resolveAppPath(appPath);
-  if (!fs.existsSync(companionBinaryPath(resolvedApp))) {
+  if (signal?.aborted) {
+    return false;
+  }
+  const binary = companionBinaryPath(appPath);
+  if (!fs.existsSync(binary)) {
     return false;
   }
 
-  await execFileAsync(
-    "open",
-    ["-g", "-j", "-a", resolvedApp, "--args", "--background"],
-    {
-      timeoutMs: 5000,
-      signal,
-    },
-  );
+  const args = ["--bridge-daemon", "--socket", socketPath];
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(binary, args, {
+      detached: true,
+      stdio: "ignore",
+    });
+    let settled = false;
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+    child.once("spawn", () => {
+      if (settled) return;
+      settled = true;
+      child.unref();
+      resolve();
+    });
+  });
 
   const deadline = Date.now() + 6000;
   while (Date.now() < deadline) {
@@ -342,7 +356,7 @@ export async function startCompanionInBackground(
         if ((error as Error)?.name === "AbortError") throw error;
       }
     }
-    await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, 100));
   }
   return false;
 }
@@ -484,6 +498,50 @@ export async function openInPhotosViaBridge(
     socketPath,
     { op: "open-in-photos", assetId },
     { timeoutMs: 6000, signal },
+  );
+}
+
+export async function getIndexingStatus(
+  socketPath = defaultSocketPath(),
+  signal?: AbortSignal,
+): Promise<BridgeResponse> {
+  return sendSocketRequest(
+    socketPath,
+    { op: "indexing-status" },
+    { timeoutMs: 10000, signal },
+  );
+}
+
+export async function startIndexingNow(
+  socketPath = defaultSocketPath(),
+  signal?: AbortSignal,
+): Promise<BridgeResponse> {
+  return sendSocketRequest(
+    socketPath,
+    { op: "indexing-start" },
+    { timeoutMs: 15000, signal },
+  );
+}
+
+export async function stopIndexingNow(
+  socketPath = defaultSocketPath(),
+  signal?: AbortSignal,
+): Promise<BridgeResponse> {
+  return sendSocketRequest(
+    socketPath,
+    { op: "indexing-stop" },
+    { timeoutMs: 45000, signal },
+  );
+}
+
+export async function resumeIndexingSchedule(
+  socketPath = defaultSocketPath(),
+  signal?: AbortSignal,
+): Promise<BridgeResponse> {
+  return sendSocketRequest(
+    socketPath,
+    { op: "indexing-resume" },
+    { timeoutMs: 15000, signal },
   );
 }
 

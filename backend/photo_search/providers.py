@@ -58,19 +58,54 @@ class ModelProvider:
         return result.stdout.strip() if result.returncode == 0 else ""
 
 
+@dataclass(frozen=True)
+class IndexingSchedule:
+    overnight_only: bool = True
+    start_hour: int = 2
+    end_hour: int = 7
+    min_idle_seconds: int = 300
+    require_ac_power: bool = True
+    min_battery_percent: int = 60
+
+
 def default_provider() -> ModelProvider:
     return ModelProvider(
-        id="qwen-4090",
-        name="Qwen 4090",
+        id="qwen-local-35b-a3b",
+        name="Local Qwen3.5 35B-A3B",
         kind="local",
         base_url=os.environ.get(
-            "PHOTO_SEARCH_QWEN_URL", "http://127.0.0.1:18000/v1"
+            "PHOTO_SEARCH_LOCAL_URL", "http://127.0.0.1:1234/v1"
         ).rstrip("/"),
-        model=os.environ.get("PHOTO_SEARCH_QWEN_MODEL", "qwen3.8-27b-fp8"),
-        producer="qwen-vlm",
-        requires_tailscale=True,
-        json_mode=True,
-        qwen_thinking_control=True,
+        model=os.environ.get("PHOTO_SEARCH_LOCAL_MODEL", "qwen3.5-35b-a3b-uncensored"),
+        producer="qwen-vlm-local",
+        requires_tailscale=False,
+        json_mode=False,
+        qwen_thinking_control=False,
+        reasoning_effort=None,
+    )
+
+
+def load_indexing_schedule(path: Path = PROVIDER_CONFIG_PATH) -> IndexingSchedule:
+    if not path.is_file():
+        return IndexingSchedule()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return IndexingSchedule()
+    raw = payload.get("indexing_schedule")
+    if not isinstance(raw, dict):
+        return IndexingSchedule()
+    start_hour = int(raw.get("start_hour", 2)) % 24
+    end_hour = int(raw.get("end_hour", 7)) % 24
+    min_idle_seconds = max(0, int(raw.get("min_idle_seconds", 300)))
+    min_battery_percent = max(0, min(100, int(raw.get("min_battery_percent", 60))))
+    return IndexingSchedule(
+        overnight_only=bool(raw.get("overnight_only", True)),
+        start_hour=start_hour,
+        end_hour=end_hour,
+        min_idle_seconds=min_idle_seconds,
+        require_ac_power=bool(raw.get("require_ac_power", True)),
+        min_battery_percent=min_battery_percent,
     )
 
 

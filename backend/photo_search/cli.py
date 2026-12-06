@@ -15,7 +15,14 @@ from .qwen import QwenClient
 from .providers import load_provider
 from .search import search
 from .sources import import_files, import_library_benchmark_sample, import_photos_selection
-from .worker import load_worker_status, run_full_library_worker
+from .worker import (
+    indexing_control_status,
+    load_worker_status,
+    resume_indexing_schedule,
+    run_full_library_worker,
+    start_indexing_now,
+    stop_indexing_now,
+)
 from .network import load_network_status, recover_model_connection
 from .embeddings import index_embeddings
 
@@ -72,6 +79,10 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("stats", help="Show index counts")
     commands.add_parser("worker-run", help="Resume the unattended full-library worker")
     commands.add_parser("worker-status", help="Show unattended worker progress")
+    commands.add_parser("indexing-status", help="Show live background indexing and local model status")
+    commands.add_parser("indexing-start", help="Load local model and start background indexing immediately")
+    commands.add_parser("indexing-stop", help="Stop background indexing and unload local model immediately")
+    commands.add_parser("indexing-resume", help="Clear manual override and return to saved indexing schedule")
     commands.add_parser("network-recover", help="Repair the active private model connection")
     commands.add_parser("network-status", help="Show model connection recovery status")
 
@@ -211,6 +222,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "worker-status":
             print(json.dumps(load_worker_status(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "indexing-status":
+            print(json.dumps(indexing_control_status(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "indexing-start":
+            print(json.dumps(start_indexing_now(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "indexing-stop":
+            print(json.dumps(stop_indexing_now(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "indexing-resume":
+            print(json.dumps(resume_indexing_schedule(), ensure_ascii=False, indent=2))
             return 0
         if args.command == "network-recover":
             print(json.dumps(recover_model_connection(), ensure_ascii=False, indent=2))
