@@ -194,8 +194,10 @@ private struct RotatingFitEffect: AnimatableModifier {
 
     func body(content: Content) -> some View {
         let radians = degrees * .pi / 180
-        let width = abs(imageSize.width * cos(radians)) + abs(imageSize.height * sin(radians))
-        let height = abs(imageSize.width * sin(radians)) + abs(imageSize.height * cos(radians))
+        let cosAngle = CGFloat(Foundation.cos(radians))
+        let sinAngle = CGFloat(Foundation.sin(radians))
+        let width = abs(imageSize.width * cosAngle) + abs(imageSize.height * sinAngle)
+        let height = abs(imageSize.width * sinAngle) + abs(imageSize.height * cosAngle)
         let fit = min(canvasSize.width / max(width, 1), canvasSize.height / max(height, 1))
 
         content
