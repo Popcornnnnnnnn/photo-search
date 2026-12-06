@@ -48,12 +48,12 @@ export async function openItemInPhotos(item: BridgePhotoItem): Promise<void> {
         );
         if (!started) {
           throw new Error(
-            "Could not connect to the Photo Search companion bridge.",
+            "Could not connect to the Photo Search background bridge.",
           );
         }
       } else {
         throw new Error(
-          "Open Photo Search.app first to jump directly to Apple Photos.",
+          "Enable Auto-Start Background Search Bridge (or open Photo Search.app) to jump directly to Apple Photos.",
         );
       }
     }

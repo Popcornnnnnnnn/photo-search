@@ -18,6 +18,7 @@ final class PhotoEncoderStore {
 
     private(set) var state: State
     private(set) var lastFailure: String?
+    private(set) var backend: String?
 
     /// Release the model when macOS reports memory pressure.
     var offloadsWhenMemoryIsTight: Bool {
@@ -26,18 +27,43 @@ final class PhotoEncoderStore {
         }
     }
 
-    @ObservationIgnored private let client = PhotoEncoderClient()
+    /// Release the model after a period without search queries.
+    var offloadsWhenIdle: Bool {
+        didSet {
+            UserDefaults.standard.set(offloadsWhenIdle, forKey: Prefs.offloadEncoderWhenIdle)
+            if offloadsWhenIdle {
+                scheduleIdleOffloadIfReady()
+            } else {
+                idleTask?.cancel()
+                idleTask = nil
+            }
+        }
+    }
+
+    @ObservationIgnored private let client: PhotoEncoderClient
+    @ObservationIgnored private let idleTimeout: Duration
     @ObservationIgnored private var pressureSource: DispatchSourceMemoryPressure?
+    @ObservationIgnored private var idleTask: Task<Void, Never>?
+    @ObservationIgnored private var activeEmbeds = 0
     @ObservationIgnored private var inFlight: Task<Bool, Never>?
     @ObservationIgnored private var inFlightID: UUID?
     @ObservationIgnored private var loadGeneration = 0
 
-    init() {
+    init(
+        client: PhotoEncoderClient = PhotoEncoderClient(),
+        idleTimeout: Duration = .seconds(300)
+    ) {
         let defaults = UserDefaults.standard
         if defaults.object(forKey: Prefs.offloadEncoderWhenTight) == nil {
             defaults.set(true, forKey: Prefs.offloadEncoderWhenTight)
         }
+        if defaults.object(forKey: Prefs.offloadEncoderWhenIdle) == nil {
+            defaults.set(true, forKey: Prefs.offloadEncoderWhenIdle)
+        }
         offloadsWhenMemoryIsTight = defaults.bool(forKey: Prefs.offloadEncoderWhenTight)
+        offloadsWhenIdle = defaults.bool(forKey: Prefs.offloadEncoderWhenIdle)
+        self.client = client
+        self.idleTimeout = idleTimeout
         state = client.isAvailable
             ? .offloaded
             : .unavailable("The visual search encoder is not installed for this app.")
@@ -87,6 +113,19 @@ final class PhotoEncoderStore {
         }
     }
 
+    var modelDescription: String {
+        if let backend, backend.hasPrefix("mlx-text-"), backend.hasSuffix("bit") {
+            let bits = backend.dropFirst("mlx-text-".count).dropLast("bit".count)
+            if !bits.isEmpty {
+                return "Qwen3-VL-Embedding-2B · \(bits)-bit text (MLX) · 2048 dimensions"
+            }
+        }
+        if backend == "mlx-text" {
+            return "Qwen3-VL-Embedding-2B · quantized text (MLX) · 2048 dimensions"
+        }
+        return "Qwen3-VL-Embedding-2B · 2048 dimensions"
+    }
+
     // MARK: - Lifecycle
 
     func refresh() async {
@@ -96,9 +135,17 @@ final class PhotoEncoderStore {
         }
         do {
             let response = try await client.send(.status) { _, _ in }
-            state = response.loaded == true
-                ? .ready(bytes: response.residentBytes ?? 0)
-                : .offloaded
+            if let reportedBackend = response.backend {
+                backend = reportedBackend
+            }
+            if response.loaded == true {
+                state = .ready(bytes: response.residentBytes ?? 0)
+                scheduleIdleOffloadIfReady()
+            } else {
+                idleTask?.cancel()
+                idleTask = nil
+                state = .offloaded
+            }
             lastFailure = nil
         } catch {
             state = .offloaded
@@ -134,10 +181,15 @@ final class PhotoEncoderStore {
     }
 
     func offload() async {
+        idleTask?.cancel()
+        idleTask = nil
         if let inFlight { _ = await inFlight.value }
         guard client.isAvailable else { return }
         do {
-            _ = try await client.send(.offload) { _, _ in }
+            let response = try await client.send(.offload) { _, _ in }
+            if let reportedBackend = response.backend {
+                backend = reportedBackend
+            }
             state = .offloaded
             lastFailure = nil
         } catch {
@@ -147,6 +199,15 @@ final class PhotoEncoderStore {
     }
 
     func embed(_ text: String) async -> [Float]? {
+        idleTask?.cancel()
+        idleTask = nil
+        activeEmbeds += 1
+        defer {
+            activeEmbeds -= 1
+            if activeEmbeds == 0 {
+                scheduleIdleOffloadIfReady()
+            }
+        }
         do {
             let response = try await client.send(.embed(text)) { _, _ in }
             lastFailure = nil
@@ -159,6 +220,8 @@ final class PhotoEncoderStore {
     }
 
     func shutdown() {
+        idleTask?.cancel()
+        idleTask = nil
         inFlight?.cancel()
         pressureSource?.cancel()
         pressureSource = nil
@@ -168,6 +231,8 @@ final class PhotoEncoderStore {
     // MARK: - Internals
 
     private func load() async -> Bool {
+        idleTask?.cancel()
+        idleTask = nil
         loadGeneration += 1
         let generation = loadGeneration
         state = .loading(progress: 0, stage: "Starting the visual search encoder")
@@ -179,14 +244,34 @@ final class PhotoEncoderStore {
                 }
             }
             guard generation == loadGeneration, !Task.isCancelled else { return false }
+            if let reportedBackend = response.backend {
+                backend = reportedBackend
+            }
             state = .ready(bytes: response.residentBytes ?? 0)
             lastFailure = nil
+            scheduleIdleOffloadIfReady()
             return true
         } catch {
             guard generation == loadGeneration else { return false }
             state = .offloaded
             lastFailure = error is CancellationError ? nil : error.localizedDescription
             return false
+        }
+    }
+
+    private func scheduleIdleOffloadIfReady() {
+        idleTask?.cancel()
+        idleTask = nil
+        guard offloadsWhenIdle, activeEmbeds == 0, case .ready = state else { return }
+        let timeout = idleTimeout
+        idleTask = Task { [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled, let self else { return }
+            guard self.offloadsWhenIdle,
+                  self.activeEmbeds == 0,
+                  self.inFlight == nil,
+                  case .ready = self.state else { return }
+            await self.offload()
         }
     }
 

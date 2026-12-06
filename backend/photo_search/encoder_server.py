@@ -18,10 +18,11 @@ from typing import Any
 from .embeddings import (
     DIMENSIONS,
     embed_query,
-    load_local_embedder,
-    local_embedder,
-    resident_bytes,
-    unload_local_embedder,
+    is_query_embedder_loaded,
+    load_query_embedder,
+    query_encoder_backend,
+    query_resident_bytes,
+    unload_query_embedder,
 )
 
 
@@ -32,7 +33,7 @@ def _emit(payload: dict[str, Any]) -> None:
 
 def is_loaded() -> bool:
     """Report whether this process is currently holding the encoder in memory."""
-    return local_embedder.cache_info().currsize > 0
+    return is_query_embedder_loaded()
 
 
 def _report(fraction: float, stage: str) -> None:
@@ -41,8 +42,11 @@ def _report(fraction: float, stage: str) -> None:
 
 def _loaded_event(reused: bool) -> dict[str, Any]:
     return {
-        "event": "loaded", "dimensions": DIMENSIONS, "reused": reused,
-        "resident_bytes": resident_bytes(),
+        "event": "loaded",
+        "dimensions": DIMENSIONS,
+        "reused": reused,
+        "resident_bytes": query_resident_bytes(),
+        "backend": query_encoder_backend(),
     }
 
 
@@ -56,14 +60,19 @@ def _load(announce: bool = True) -> None:
         if announce:
             _emit(_loaded_event(reused=True))
         return
-    load_local_embedder(progress=_report)
+    load_query_embedder(progress=_report)
     if announce:
         _emit(_loaded_event(reused=False))
 
 
 def _offload() -> None:
-    unload_local_embedder()
-    _emit({"event": "offloaded", "dimensions": DIMENSIONS, "resident_bytes": resident_bytes()})
+    unload_query_embedder()
+    _emit({
+        "event": "offloaded",
+        "dimensions": DIMENSIONS,
+        "resident_bytes": query_resident_bytes(),
+        "backend": query_encoder_backend(),
+    })
 
 
 def _embed(text: str) -> None:
@@ -90,8 +99,11 @@ def serve() -> int:
         try:
             if command == "status":
                 _emit({
-                    "event": "status", "loaded": is_loaded(), "dimensions": DIMENSIONS,
-                    "resident_bytes": resident_bytes(),
+                    "event": "status",
+                    "loaded": is_loaded(),
+                    "dimensions": DIMENSIONS,
+                    "resident_bytes": query_resident_bytes(),
+                    "backend": query_encoder_backend(),
                 })
             elif command == "load":
                 _load()

@@ -85,6 +85,7 @@ enum Prefs {
     static let increaseContrast = "lg.increaseContrast"
     static let searchHistory = "photoSearch.searchHistory"
     static let offloadEncoderWhenTight = "photoSearch.offloadEncoderWhenTight"
+    static let offloadEncoderWhenIdle = "photoSearch.offloadEncoderWhenIdle"
 }
 
 extension EnvironmentValues {

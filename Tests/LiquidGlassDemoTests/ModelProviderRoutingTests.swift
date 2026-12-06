@@ -10,7 +10,7 @@ import Testing
         config.fallbackProviderID = profile.id
         let data = try JSONEncoder().encode(config)
         let decoded = try JSONDecoder().decode(ModelProviderFile.self, from: data)
-        #expect(decoded.activeProviderID == ModelProviderProfile.qwen4090.id)
+        #expect(decoded.activeProviderID == ModelProviderProfile.localQwen27B.id)
         #expect(decoded.providers.last?.chatgptAccountID == "oaiapp_test")
         #expect(!String(decoding: data, as: UTF8.self).contains("access_token"))
         let status = PhotoWorkerStatus.Snapshot(
@@ -21,29 +21,36 @@ import Testing
     @Test func pythonStatusFieldsDecodeIntoTheEffectiveProvider() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let data = Data(#"{"status":"running","requested_provider_id":"qwen-4090","provider_id":"qwen-local-27b","fallback_reason":"connection refused"}"#.utf8)
+        let data = Data(#"{"status":"running","requested_provider_id":"qwen-4090","provider_id":"qwen-local-35b-a3b","fallback_reason":"connection refused"}"#.utf8)
         let payload = try decoder.decode(PhotoWorkerStatus.Payload.self, from: data)
         #expect(payload.requestedProviderId == "qwen-4090")
-        #expect(payload.providerId == "qwen-local-27b")
+        #expect(payload.providerId == "qwen-local-35b-a3b")
         #expect(payload.fallbackReason == "connection refused")
-        var config = ModelProviderFile.default
-        config.providers.append(.localQwen27B)
-        config.fallbackProviderID = "qwen-local-27b"
+        let config = ModelProviderFile(
+            activeProviderID: ModelProviderProfile.qwen4090.id,
+            reprocessExisting: false,
+            providers: [.qwen4090, .localQwen27B],
+            fallbackProviderID: "qwen-local-35b-a3b"
+        )
         let snapshot = PhotoWorkerStatus.Snapshot(payload: payload, activity: .indexing, updated: Date())
-        #expect(config.effectiveProvider(worker: snapshot)?.model == "qwen3.8-27b-uncensored")
+        #expect(config.effectiveProvider(worker: snapshot)?.model == "qwen3.5-35b-a3b-uncensored")
     }
 
-    @Test func oldConfigurationStillDecodesWithoutFallback() throws {
+    @Test func oldConfigurationStillDecodesWithoutFallbackOrSchedule() throws {
         let data = try JSONEncoder().encode(ModelProviderFile.default)
         let config = try JSONDecoder().decode(ModelProviderFile.self, from: data)
         #expect(config.fallbackProviderID == nil)
-        #expect(config.effectiveProvider(worker: nil)?.id == ModelProviderProfile.qwen4090.id)
+        #expect(config.effectiveProvider(worker: nil)?.id == ModelProviderProfile.localQwen27B.id)
+        #expect(config.resolvedIndexingSchedule == .default)
     }
 
     @Test func onlyFreshMatchingWorkerMayReportTheFallbackAsActive() {
-        var config = ModelProviderFile.default
-        config.providers.append(.localQwen27B)
-        config.fallbackProviderID = ModelProviderProfile.localQwen27B.id
+        let config = ModelProviderFile(
+            activeProviderID: ModelProviderProfile.qwen4090.id,
+            reprocessExisting: false,
+            providers: [.qwen4090, .localQwen27B],
+            fallbackProviderID: ModelProviderProfile.localQwen27B.id
+        )
         var worker = PhotoWorkerStatus.Snapshot(
             payload: .init(status: "running", requestedProviderId: config.activeProviderID,
                            providerId: config.fallbackProviderID),

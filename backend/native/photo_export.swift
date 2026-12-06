@@ -7,6 +7,7 @@ import Photos
 struct ExportRecord: Codable {
     let id: String
     let localIdentifier: String
+    let cloudIdentifier: String?
     let path: String
     let filename: String
     let capturedAt: String?
@@ -22,6 +23,7 @@ struct ExportRecord: Codable {
     enum CodingKeys: String, CodingKey {
         case id
         case localIdentifier = "local_identifier"
+        case cloudIdentifier = "cloud_identifier"
         case path
         case filename
         case capturedAt = "captured_at"
@@ -75,6 +77,49 @@ func stableID(_ value: String) -> String {
     return "photos-" + digest.prefix(12).map { String(format: "%02x", $0) }.joined()
 }
 
+func batchCloudIdentifiers(for localIdentifiers: [String]) -> (mappings: [String: String], missing: [String]) {
+    var mappings: [String: String] = [:]
+    var missing: [String] = []
+    let unique = Array(Set(localIdentifiers.filter { !$0.isEmpty }))
+    let library = PHPhotoLibrary.shared()
+    for start in stride(from: 0, to: unique.count, by: 1000) {
+        let end = min(start + 1000, unique.count)
+        let chunk = Array(unique[start..<end])
+        let results = library.cloudIdentifierMappings(forLocalIdentifiers: chunk)
+        for localID in chunk {
+            switch results[localID] {
+            case .success(let cloudID):
+                mappings[localID] = cloudID.stringValue
+            default:
+                missing.append(localID)
+            }
+        }
+    }
+    return (mappings, missing)
+}
+
+func batchLocalIdentifiers(for cloudIdentifiers: [String]) -> (mappings: [String: String], missing: [String]) {
+    var mappings: [String: String] = [:]
+    var missing: [String] = []
+    let unique = Array(Set(cloudIdentifiers.filter { !$0.isEmpty }))
+    let library = PHPhotoLibrary.shared()
+    for start in stride(from: 0, to: unique.count, by: 1000) {
+        let end = min(start + 1000, unique.count)
+        let chunk = Array(unique[start..<end])
+        let cloudObjects = chunk.map { PHCloudIdentifier(stringValue: $0) }
+        let results = library.localIdentifierMappings(for: cloudObjects)
+        for (rawCloudID, cloudObj) in zip(chunk, cloudObjects) {
+            switch results[cloudObj] {
+            case .success(let localID):
+                mappings[rawCloudID] = localID
+            default:
+                missing.append(rawCloudID)
+            }
+        }
+    }
+    return (mappings, missing)
+}
+
 func jpegData(_ image: NSImage, identifier: String) throws -> Data {
     guard
         let tiff = image.tiffRepresentation,
@@ -108,28 +153,117 @@ func requestPreview(asset: PHAsset, manager: PHImageManager) throws -> NSImage {
     return result
 }
 
-func exportVideo(asset: PHAsset, manager: PHImageManager, destination: URL) async throws {
+func exportSession(
+    for asset: PHAsset,
+    manager: PHImageManager,
+    options: PHVideoRequestOptions,
+    preset: String
+) async -> (AVAssetExportSession?, Error?) {
+    await withCheckedContinuation { continuation in
+        manager.requestExportSession(forVideo: asset, options: options, exportPreset: preset) { session, info in
+            let error = info?[PHImageErrorKey] as? Error
+            continuation.resume(returning: (session, error))
+        }
+    }
+}
+
+func requestReadOnlyAVAsset(
+    for asset: PHAsset,
+    manager: PHImageManager,
+    options: PHVideoRequestOptions
+) async -> (AVAsset?, Error?) {
+    await withCheckedContinuation { continuation in
+        manager.requestAVAsset(forVideo: asset, options: options) { avAsset, _, info in
+            let error = info?[PHImageErrorKey] as? Error
+            continuation.resume(returning: (avAsset, error))
+        }
+    }
+}
+
+func safeVideoExtension(from pathExtension: String) -> String {
+    let lower = pathExtension.lowercased()
+    guard !lower.isEmpty,
+          lower.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+        return "mov"
+    }
+    return lower
+}
+
+func exportVideo(asset: PHAsset, manager: PHImageManager, outputDirectory: URL) async throws -> URL {
     let options = PHVideoRequestOptions()
     options.version = .current
     options.deliveryMode = .highQualityFormat
     options.isNetworkAccessAllowed = true
-    let session: AVAssetExportSession? = await withCheckedContinuation { continuation in
-        manager.requestExportSession(forVideo: asset, options: options,
-                                     exportPreset: AVAssetExportPresetPassthrough) { session, _ in
-            continuation.resume(returning: session)
+
+    let presets = [
+        AVAssetExportPresetPassthrough,
+        AVAssetExportPresetHighestQuality,
+        AVAssetExportPreset1280x720,
+    ]
+    let outputFormats: [(fileType: AVFileType, ext: String)] = [
+        (.mov, "mov"),
+        (.mp4, "mp4"),
+    ]
+
+    var lastError: Error?
+
+    for preset in presets {
+        let (session, requestError) = await exportSession(
+            for: asset,
+            manager: manager,
+            options: options,
+            preset: preset
+        )
+        if let requestError {
+            lastError = requestError
+        }
+        guard let session else { continue }
+
+        for format in outputFormats where session.supportedFileTypes.contains(format.fileType) {
+            let destination = outputDirectory.appendingPathComponent("video.\(format.ext)")
+            let temporary = outputDirectory.appendingPathComponent("video.tmp.\(format.ext)")
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            try? FileManager.default.removeItem(at: temporary)
+
+            do {
+                try await session.export(to: temporary, as: format.fileType)
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.moveItem(at: temporary, to: destination)
+                return destination
+            } catch {
+                lastError = error
+            }
         }
     }
-    guard let session, session.supportedFileTypes.contains(.mov) else {
-        throw ExportError.imageUnavailable(asset.localIdentifier)
+
+    // Only fall back to copying if PhotoKit resolves the current version to a
+    // standalone readable file (never bypass edits on an unrendered AVComposition).
+    let (avAsset, avError) = await requestReadOnlyAVAsset(for: asset, manager: manager, options: options)
+    if let avError {
+        lastError = lastError ?? avError
     }
-    let temporary = destination.deletingPathExtension().appendingPathExtension("tmp.mov")
-    defer { try? FileManager.default.removeItem(at: temporary) }
-    try? FileManager.default.removeItem(at: temporary)
-    try await session.export(to: temporary, as: .mov)
-    if FileManager.default.fileExists(atPath: destination.path) {
-        try FileManager.default.removeItem(at: destination)
+    if let urlAsset = avAsset as? AVURLAsset {
+        let ext = safeVideoExtension(from: urlAsset.url.pathExtension)
+        let destination = outputDirectory.appendingPathComponent("video.\(ext)")
+        let temporary = outputDirectory.appendingPathComponent("video.tmp.\(ext)")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try? FileManager.default.removeItem(at: temporary)
+
+        do {
+            try FileManager.default.copyItem(at: urlAsset.url, to: temporary)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.moveItem(at: temporary, to: destination)
+            return destination
+        } catch {
+            lastError = lastError ?? error
+        }
     }
-    try FileManager.default.moveItem(at: temporary, to: destination)
+
+    throw lastError ?? ExportError.imageUnavailable(asset.localIdentifier)
 }
 
 @main
@@ -160,6 +294,26 @@ struct PhotoExporter {
                 return
             }
 
+            if let inputPath = argument("--map-cloud-ids") {
+                let raw = try Data(contentsOf: URL(fileURLWithPath: inputPath))
+                let localIDs = try JSONDecoder().decode([String].self, from: raw)
+                let (mappings, missing) = batchCloudIdentifiers(for: localIDs)
+                let payload: [String: Any] = ["mappings": mappings, "missing": missing]
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                try data.write(to: output.appendingPathComponent("result.json"), options: .atomic)
+                return
+            }
+
+            if let inputPath = argument("--resolve-cloud-ids") {
+                let raw = try Data(contentsOf: URL(fileURLWithPath: inputPath))
+                let cloudIDs = try JSONDecoder().decode([String].self, from: raw)
+                let (mappings, missing) = batchLocalIdentifiers(for: cloudIDs)
+                let payload: [String: Any] = ["mappings": mappings, "missing": missing]
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                try data.write(to: output.appendingPathComponent("result.json"), options: .atomic)
+                return
+            }
+
             // Full-library scans only keep a preview. Export a video on demand
             // into the caller's temporary directory when it needs indexing.
             if let identifier = argument("--video-id") {
@@ -173,8 +327,7 @@ struct PhotoExporter {
                 guard let expected = argument("--expected-modified-at"), expected == modifiedAt else {
                     throw ExportError.imageUnavailable(identifier)
                 }
-                let destination = output.appendingPathComponent("video.mov")
-                try await exportVideo(asset: asset, manager: PHImageManager.default(), destination: destination)
+                let destination = try await exportVideo(asset: asset, manager: PHImageManager.default(), outputDirectory: output)
                 let current = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject
                 guard let current,
                       (current.modificationDate.map { iso.string(from: $0) } ?? "") == expected else {
@@ -255,6 +408,7 @@ struct PhotoExporter {
             var failedIDs: [String] = []
             var regenerated = 0
             let outputDir = output.resolvingSymlinksInPath().standardizedFileURL
+            let (cloudMap, _) = batchCloudIdentifiers(for: selected.map(\.localIdentifier))
 
             for asset in selected {
                 do {
@@ -294,6 +448,7 @@ struct PhotoExporter {
                     let record = ExportRecord(
                         id: id,
                         localIdentifier: asset.localIdentifier,
+                        cloudIdentifier: cloudMap[asset.localIdentifier],
                         path: destination.path,
                         filename: id + (isVideo ? ".mov" : ".jpg"),
                         capturedAt: asset.creationDate.map { iso.string(from: $0) },

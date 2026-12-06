@@ -13,6 +13,10 @@ import {
 import { useEffect, useState } from "react";
 import { copyItemImage, openItemInPhotos } from "../lib/actions";
 import {
+  orderPhotoActions,
+  resolveDefaultPhotoAction,
+} from "../lib/photoActions";
+import {
   PHOTO_SEARCH_REPO_URL,
   buildDeepLink,
   defaultSocketPath,
@@ -26,6 +30,7 @@ import type {
   BridgeEncoderStatus,
   BridgePhotoItem,
   BridgeStats,
+  DefaultPhotoAction,
   EnvironmentStatus,
   ExtensionPreferences,
   PhotoSection,
@@ -68,6 +73,37 @@ const TIME_LABELS: Record<PhotoTimeFilter, string> = {
   lastYear: "Last Year",
 };
 
+const captureDateFormat = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+const captionSegments = new Intl.Segmenter();
+
+function compactCaption(caption: string): string {
+  const text = caption.trim().split(/[。！？\n]|[.!?]\s/, 1)[0];
+  let width = 0;
+  let end = 0;
+  for (const { segment, index } of captionSegments.segment(text)) {
+    // Wide glyphs take about twice the space of Latin letters in a tile caption.
+    width +=
+      /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Extended_Pictographic}\uFF01-\uFF60]/u.test(
+        segment,
+      )
+        ? 2
+        : 1;
+    if (width > 26) {
+      const prefix = text.slice(0, end).trimEnd();
+      const lastSpace = prefix.lastIndexOf(" ");
+      const cutInsideWord =
+        /[a-z0-9]$/i.test(prefix) && /^[a-z0-9]/i.test(segment);
+      return `${cutInsideWord && lastSpace > 12 ? prefix.slice(0, lastSpace) : prefix}…`;
+    }
+    end = index + segment.length;
+  }
+  return text;
+}
+
 export interface PhotoSearchGridProps {
   fixedSection?: PhotoSection;
   excludeVideos?: boolean;
@@ -80,6 +116,9 @@ export function PhotoSearchGrid({
   searchBarPlaceholder = "Search photos and videos by description, scene, or text…",
 }: PhotoSearchGridProps) {
   const prefs = getPreferenceValues<ExtensionPreferences>();
+  const defaultPhotoAction = resolveDefaultPhotoAction(
+    prefs.defaultPhotoAction,
+  );
   const limit = Number.parseInt(prefs.resultLimit || "40", 10) || 40;
   const fetchLimit = excludeVideos ? Math.min(limit + 20, 200) : limit;
   const autoStart = prefs.autoStartCompanion !== false;
@@ -299,7 +338,7 @@ export function PhotoSearchGrid({
     <Grid
       columns={4}
       fit={Grid.Fit.Fill}
-      aspectRatio="4/3"
+      aspectRatio={excludeVideos ? "4/3" : "3/2"}
       filtering={false}
       isLoading={isLoading}
       searchText={searchText}
@@ -423,21 +462,44 @@ export function PhotoSearchGrid({
         <Grid.Section title={sectionTitle} subtitle={subtitleParts.join(" · ")}>
           {items.map((item) => {
             const previewPath = previewImagePath(item);
-            const itemTitle = item.shortCaption || item.filename;
-            const itemSubtitleParts = [
+            const itemTitle = item.shortCaption.trim() || item.filename;
+            const capturedAt = item.capturedAt
+              ? new Date(item.capturedAt)
+              : null;
+            const captureDate =
+              capturedAt && Number.isFinite(capturedAt.getTime())
+                ? captureDateFormat.format(capturedAt)
+                : null;
+            const itemMetadata = [
               item.isVideo && item.displayDuration
                 ? `Video · ${item.displayDuration}`
-                : item.displayAssetType,
-              item.displayCapturedAt,
-              item.matchLabel || undefined,
-            ].filter(Boolean);
+                : item.displayAssetType === "Poster / Meme"
+                  ? "Graphic"
+                  : item.displayAssetType,
+              captureDate,
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            const orderedPhotoActions = item.isVideo
+              ? []
+              : orderPhotoActions(defaultPhotoAction, {
+                  canOpenInPhotos: item.canOpenInPhotos,
+                  hasPreview: Boolean(previewPath),
+                  includeInspect: true,
+                  includeQuickLook: true,
+                });
 
             return (
               <Grid.Item
                 key={item.id}
+                id={item.id}
                 content={previewPath ? { source: previewPath } : Icon.Image}
-                title={itemTitle}
-                subtitle={itemSubtitleParts.join(" · ")}
+                title={
+                  item.isVideo
+                    ? compactCaption(itemTitle) || itemTitle
+                    : itemMetadata
+                }
+                subtitle={item.isVideo ? itemMetadata : undefined}
                 accessory={
                   item.isVideo
                     ? {
@@ -492,44 +554,99 @@ export function PhotoSearchGrid({
                               onAction={() => void copyItemImage(item)}
                             />
                           ) : null}
-                        </>
-                      ) : (
-                        <>
-                          <Action
-                            title="Copy Image"
-                            icon={Icon.Clipboard}
-                            onAction={() => void copyItemImage(item)}
-                          />
-                          <Action
-                            title="Open in Photo Search"
-                            icon={Icon.AppWindow}
-                            shortcut={{ modifiers: ["cmd"], key: "return" }}
-                            onAction={() =>
-                              void open(buildDeepLink("asset", { id: item.id }))
-                            }
-                          />
-                          {item.canOpenInPhotos ? (
-                            <Action
-                              title="Open in Apple Photos"
-                              icon={Icon.Image}
-                              shortcut={Keyboard.Shortcut.Common.Open}
-                              onAction={() => void openItemInPhotos(item)}
+                          {previewPath ? (
+                            <Action.ToggleQuickLook
+                              title="Toggle Quick Look"
+                              shortcut={
+                                Keyboard.Shortcut.Common.ToggleQuickLook
+                              }
                             />
                           ) : null}
-                          <Action.Push
-                            title="Inspect Details"
-                            icon={Icon.Info}
-                            shortcut={{ modifiers: ["cmd"], key: "i" }}
-                            target={<PhotoDetail item={item} />}
-                          />
                         </>
+                      ) : (
+                        orderedPhotoActions.map(
+                          (action: DefaultPhotoAction, index: number) => {
+                            switch (action) {
+                              case "openInApplePhotos":
+                                return (
+                                  <Action
+                                    key={action}
+                                    title="Open in Apple Photos"
+                                    icon={Icon.Image}
+                                    shortcut={
+                                      index === 0
+                                        ? undefined
+                                        : Keyboard.Shortcut.Common.Open
+                                    }
+                                    onAction={() => void openItemInPhotos(item)}
+                                  />
+                                );
+                              case "openInPhotoSearch":
+                                return (
+                                  <Action
+                                    key={action}
+                                    title="Open in Photo Search"
+                                    icon={Icon.AppWindow}
+                                    shortcut={
+                                      index === 0 || index === 1
+                                        ? undefined
+                                        : {
+                                            modifiers: ["cmd", "shift"],
+                                            key: "return",
+                                          }
+                                    }
+                                    onAction={() =>
+                                      void open(
+                                        buildDeepLink("asset", { id: item.id }),
+                                      )
+                                    }
+                                  />
+                                );
+                              case "copyImage":
+                                return (
+                                  <Action
+                                    key={action}
+                                    title="Copy Image"
+                                    icon={Icon.Clipboard}
+                                    shortcut={
+                                      index === 0
+                                        ? undefined
+                                        : Keyboard.Shortcut.Common.Copy
+                                    }
+                                    onAction={() => void copyItemImage(item)}
+                                  />
+                                );
+                              case "inspect":
+                                return (
+                                  <Action.Push
+                                    key={action}
+                                    title="Inspect Details"
+                                    icon={Icon.Info}
+                                    shortcut={
+                                      index === 0
+                                        ? undefined
+                                        : { modifiers: ["cmd"], key: "i" }
+                                    }
+                                    target={<PhotoDetail item={item} />}
+                                  />
+                                );
+                              case "quickLook":
+                                return (
+                                  <Action.ToggleQuickLook
+                                    key={action}
+                                    title="Toggle Quick Look"
+                                    shortcut={
+                                      index === 0
+                                        ? undefined
+                                        : Keyboard.Shortcut.Common
+                                            .ToggleQuickLook
+                                    }
+                                  />
+                                );
+                            }
+                          },
+                        )
                       )}
-                      {previewPath ? (
-                        <Action.ToggleQuickLook
-                          title="Toggle Quick Look"
-                          shortcut={Keyboard.Shortcut.Common.ToggleQuickLook}
-                        />
-                      ) : null}
                     </ActionPanel.Section>
 
                     <ActionPanel.Section title="Search & Filters">

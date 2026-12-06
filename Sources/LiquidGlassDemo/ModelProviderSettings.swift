@@ -47,18 +47,18 @@ struct ModelProviderProfile: Codable, Equatable, Identifiable {
     )
 
     static let localQwen27B = ModelProviderProfile(
-        id: "qwen-local-27b",
-        name: "Local Qwen 27B",
+        id: "qwen-local-35b-a3b",
+        name: "Local Qwen3.5 35B-A3B",
         kind: .local,
         baseURL: "http://127.0.0.1:1234/v1",
-        model: "qwen3.8-27b-uncensored",
+        model: "qwen3.5-35b-a3b-uncensored",
         producer: "qwen-vlm-local",
         requiresTailscale: false,
         // LM Studio rejects response_format.type = json_object. The prompt
         // still requests JSON, which the backend parses and validates.
         jsonMode: false,
         qwenThinkingControl: false,
-        reasoningEffort: "none"
+        reasoningEffort: nil
     )
 
     static func custom() -> ModelProviderProfile {
@@ -76,11 +76,45 @@ struct ModelProviderProfile: Codable, Equatable, Identifiable {
         )
     }
 
+    var isOnDemandLocalModel: Bool {
+        guard kind == .local, !requiresTailscale,
+              let components = URLComponents(string: baseURL),
+              components.scheme == "http",
+              let host = components.host?.lowercased(),
+              ["127.0.0.1", "localhost", "::1"].contains(host),
+              components.port == 1234 else {
+            return false
+        }
+        return components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == "v1"
+    }
+
     static func chatGPT(accountID: String, model: String) -> ModelProviderProfile {
         ModelProviderProfile(id: "chatgpt-plan", name: "ChatGPT", kind: .chatgpt,
                              baseURL: "https://api.openai.com/v1", model: model,
                              producer: "chatgpt-plan", requiresTailscale: false,
                              jsonMode: false, qwenThinkingControl: false, chatgptAccountID: accountID)
+    }
+}
+
+struct IndexingSchedule: Codable, Equatable, Sendable {
+    var overnightOnly: Bool = true
+    var startHour: Int = 2
+    var endHour: Int = 7
+    var minIdleSeconds: Int = 300
+    var requireACPower: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case overnightOnly = "overnight_only"
+        case startHour = "start_hour"
+        case endHour = "end_hour"
+        case minIdleSeconds = "min_idle_seconds"
+        case requireACPower = "require_ac_power"
+    }
+
+    static let `default` = IndexingSchedule()
+
+    var windowLabel: String {
+        String(format: "%02d:00–%02d:00", startHour, endHour)
     }
 }
 
@@ -90,12 +124,18 @@ struct ModelProviderFile: Codable, Equatable {
     var reprocessExisting: Bool
     var providers: [ModelProviderProfile]
     var fallbackProviderID: String? = nil
+    var indexingSchedule: IndexingSchedule? = nil
 
     enum CodingKeys: String, CodingKey {
         case version, providers
         case activeProviderID = "active_provider_id"
         case reprocessExisting = "reprocess_existing"
         case fallbackProviderID = "fallback_provider_id"
+        case indexingSchedule = "indexing_schedule"
+    }
+
+    var resolvedIndexingSchedule: IndexingSchedule {
+        indexingSchedule ?? .default
     }
 
     func effectiveProvider(worker: PhotoWorkerStatus.Snapshot?) -> ModelProviderProfile? {
@@ -109,9 +149,10 @@ struct ModelProviderFile: Codable, Equatable {
     }
 
     static let `default` = ModelProviderFile(
-        activeProviderID: ModelProviderProfile.qwen4090.id,
+        activeProviderID: ModelProviderProfile.localQwen27B.id,
         reprocessExisting: false,
-        providers: [.qwen4090]
+        providers: [.localQwen27B],
+        indexingSchedule: .default
     )
 }
 
@@ -205,13 +246,20 @@ final class ModelProviderSettings {
 
     func activateProvider(_ provider: ModelProviderProfile) throws {
         configuration.activeProviderID = provider.id
-        if provider.id != ModelProviderProfile.qwen4090.id {
-            configuration.fallbackProviderID = nil
-        } else if configuration.fallbackProviderID == nil {
-            configuration.fallbackProviderID = configuration.providers.first { $0.id == ModelProviderProfile.localQwen27B.id }?.id
-        }
+        configuration.fallbackProviderID = nil
         try persist(restartWorker: true)
         savedMessage = "Using \(provider.name)."
+    }
+
+    func updateIndexingSchedule(_ mutate: (inout IndexingSchedule) -> Void) throws {
+        var schedule = configuration.resolvedIndexingSchedule
+        let wasOvernightOnly = schedule.overnightOnly
+        mutate(&schedule)
+        configuration.indexingSchedule = schedule
+        try persist(restartWorker: wasOvernightOnly != schedule.overnightOnly)
+        savedMessage = schedule.overnightOnly
+            ? "Overnight idle indexing (\(schedule.windowLabel)) enabled."
+            : "Local indexing can now run anytime."
     }
 
     /// Saving a login/model never changes the primary or enables cloud uploads.

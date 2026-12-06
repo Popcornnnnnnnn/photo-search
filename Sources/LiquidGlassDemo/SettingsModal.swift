@@ -59,6 +59,7 @@ struct SettingsModal: View {
     let history: SearchHistoryStore
     let encoder: PhotoEncoderStore
     let indexActivity: PhotoIndexActivityStore
+    let sync: PhotoSyncStore
     let onSearch: (SearchHistoryEntry) -> Void
 
     @Environment(ThemeStore.self) private var theme
@@ -244,9 +245,13 @@ struct SettingsModal: View {
         }
     }
 
-    /// Background indexing progress, with user-initiated Photos authorization when needed.
+    /// Background indexing and iCloud sync status, with user-initiated Photos authorization when needed.
     private var indexingSection: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if sync.snapshot.shouldShowInSettings {
+                iCloudSyncCard
+            }
+
             if let snapshot = indexActivity.snapshot {
                 let payload = snapshot.payload
 
@@ -331,14 +336,156 @@ struct SettingsModal: View {
                 .padding(14)
                 .background(theme.background.opacity(0.55), in: RoundedRectangle(cornerRadius: Radius.content))
                 .themedBorder(Radius.content)
-            } else {
+            } else if !sync.snapshot.shouldShowInSettings {
                 Text("No indexing has run yet. Once the background worker starts, its progress appears here.")
                     .font(Typography.footnote)
                     .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .task { await indexActivity.refresh() }
+        .task {
+            await indexActivity.refresh()
+            await sync.refresh()
+        }
+    }
+
+    private var iCloudSyncCard: some View {
+        let snapshot = sync.snapshot
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: syncCardIcon(for: snapshot))
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(syncCardTint(for: snapshot))
+                    .frame(width: 36, height: 36)
+                    .background(theme.selectionFill, in: RoundedRectangle(cornerRadius: Radius.field))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(syncCardHeadline(for: snapshot))
+                        .font(Typography.label)
+                        .foregroundStyle(theme.textPrimary)
+                    Text(syncCardSubtitle(for: snapshot))
+                        .font(Typography.footnote)
+                        .foregroundStyle(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if !snapshot.isWriter {
+                    Button {
+                        Task { await sync.pullNow() }
+                    } label: {
+                        Text(sync.isSyncing ? "Syncing…" : "Sync Now")
+                            .font(Typography.control)
+                            .foregroundStyle(sync.isSyncing ? theme.textSecondary : theme.accent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(theme.selectionFill, in: Capsule())
+                    }
+                    .buttonStyle(HoverButtonStyle(horizontalPadding: 0, verticalPadding: 0, cornerRadius: 100))
+                    .disabled(sync.isSyncing)
+                    .help("Pull the latest synced index from iCloud Drive")
+                    .accessibilityLabel("Sync now from iCloud Drive")
+                }
+            }
+
+            if !snapshot.isWriter, snapshot.local.unresolvedPhotos > 0 {
+                Text("Waiting to match \(snapshot.local.unresolvedPhotos.formatted()) Apple Photos items on this Mac.")
+                    .font(Typography.footnote)
+                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !snapshot.isWriter, snapshot.needsPhotosAccess {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Allow Photo Search to read Apple Photos on this Mac so synced search results can open directly in Photos.")
+                        .font(Typography.footnote)
+                        .foregroundStyle(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Allow Photos Access") {
+                        Task {
+                            do {
+                                await PhotoSyncStore.requestAppPhotosAccessIfNeeded()
+                                try await indexActivity.requestPhotosAccess()
+                                sync.resetResolveRetry()
+                                await sync.pullNow()
+                            } catch {
+                                errors.present(
+                                    title: String(localized: "Photos Access", bundle: .module),
+                                    message: error.localizedDescription
+                                )
+                            }
+                        }
+                    }
+                    .buttonStyle(HoverButtonStyle())
+                }
+            }
+
+            if let error = sync.lastError {
+                Text(verbatim: error)
+                    .font(Typography.footnote)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            } else if !snapshot.needsPhotosAccess, let resolveError = snapshot.local.lastResolveError {
+                Text(verbatim: resolveError)
+                    .font(Typography.footnote)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(14)
+        .background(theme.background.opacity(0.55), in: RoundedRectangle(cornerRadius: Radius.content))
+        .themedBorder(Radius.content)
+    }
+
+    private func syncCardIcon(for snapshot: PhotoSyncSnapshot) -> String {
+        if snapshot.isWriter { return "icloud.and.arrow.up" }
+        if sync.isSyncing || snapshot.hasPendingRemoteUpdate
+            || snapshot.remoteManifestPlaceholderExists
+            || sync.lastPullResult?.status == "waiting_for_icloud_download" {
+            return "icloud.and.arrow.down"
+        }
+        return snapshot.role == .reader ? "checkmark.icloud" : "icloud"
+    }
+
+    private func syncCardTint(for snapshot: PhotoSyncSnapshot) -> Color {
+        if snapshot.isWriter || sync.isSyncing || snapshot.hasPendingRemoteUpdate { return theme.accent }
+        if snapshot.role == .reader && snapshot.local.unresolvedPhotos == 0 && sync.lastError == nil {
+            return .green
+        }
+        return theme.textSecondary
+    }
+
+    private func syncCardHeadline(for snapshot: PhotoSyncSnapshot) -> String {
+        if snapshot.isWriter { return "Publishing to iCloud Drive" }
+        if sync.isSyncing { return "Syncing from iCloud Drive…" }
+        if sync.lastPullResult?.status == "waiting_for_icloud_download"
+            || (snapshot.remoteManifest == nil && snapshot.remoteManifestPlaceholderExists) {
+            return "Waiting for iCloud Drive"
+        }
+        if snapshot.hasPendingRemoteUpdate { return "iCloud Sync update available" }
+        return snapshot.role == .reader ? "iCloud Sync up to date" : "iCloud Sync"
+    }
+
+    private func syncCardSubtitle(for snapshot: PhotoSyncSnapshot) -> String {
+        var parts: [String] = []
+        if snapshot.isWriter {
+            if let seq = snapshot.local.publishedSeq {
+                parts.append("Revision #\(seq)")
+            }
+            parts.append("\(snapshot.local.withCloudID.formatted()) / \(snapshot.local.availablePhotos.formatted()) photos mapped")
+            if let pushed = snapshot.local.lastPushedAt {
+                parts.append("Last pushed \(pushed.formatted(date: .abbreviated, time: .shortened))")
+            }
+            return parts.joined(separator: " · ")
+        }
+        if let seq = snapshot.local.appliedSeq ?? snapshot.remoteManifest?.latestSeq {
+            parts.append("Revision #\(seq)")
+        }
+        if snapshot.local.availablePhotos > 0 {
+            parts.append("\(snapshot.local.availablePhotos.formatted()) photos")
+        }
+        if let pulled = snapshot.local.lastPulledAt {
+            parts.append("Last synced \(pulled.formatted(date: .abbreviated, time: .shortened))")
+        }
+        return parts.isEmpty ? "Ready to download your synced library index" : parts.joined(separator: " · ")
     }
 
     private func coverage(_ count: Int?, total: Int?) -> String {
@@ -398,7 +545,7 @@ struct SettingsModal: View {
                     Text(encoder.residentDescription)
                         .font(Typography.label)
                         .foregroundStyle(theme.textPrimary)
-                    Text("Qwen3-VL-Embedding-2B · 2048 dimensions")
+                    Text(encoder.modelDescription)
                         .font(Typography.footnote)
                         .foregroundStyle(theme.textSecondary)
                 }
@@ -437,6 +584,14 @@ struct SettingsModal: View {
                 isOn: Binding(
                     get: { encoder.offloadsWhenMemoryIsTight },
                     set: { encoder.offloadsWhenMemoryIsTight = $0 }
+                )
+            )
+            toggleRow(
+                "Offload after 5 minutes idle",
+                "Release the local query model automatically after 5 minutes without a search. The next search reloads it quickly.",
+                isOn: Binding(
+                    get: { encoder.offloadsWhenIdle },
+                    set: { encoder.offloadsWhenIdle = $0 }
                 )
             )
         }
@@ -910,7 +1065,8 @@ struct SliderControl: View {
 #Preview {
     SettingsModal(model: TransparencyModel(), ui: UIState(), a11y: AccessibilitySettings(),
                   history: SearchHistoryStore(defaults: UserDefaults(suiteName: "PhotoSearchHistoryPreview")!),
-                  encoder: PhotoEncoderStore(), indexActivity: PhotoIndexActivityStore()) { _ in }
+                  encoder: PhotoEncoderStore(), indexActivity: PhotoIndexActivityStore(),
+                  sync: PhotoSyncStore()) { _ in }
         .frame(width: 1000, height: 760)
         .environment(ThemeStore())
         .environment(ErrorStore())

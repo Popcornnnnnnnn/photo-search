@@ -94,6 +94,7 @@ import Testing
 
     private func cleanUp(_ fixture: Fixture) {
         Darwin.unlink(fixture.socketPath)
+        Darwin.unlink(PhotoSearchBridge.lockPath(forSocketPath: fixture.socketPath))
         try? FileManager.default.removeItem(at: fixture.directory)
     }
 
@@ -331,5 +332,153 @@ import Testing
 
         let pong = try await sendSocketJSON(fixture.socketPath, json: #"{"op":"ping"}"#)
         #expect(pong.ok)
+    }
+
+    @Test func unixSocketServerLockPreventsSecondServerClobberingActiveSocket() async throws {
+        let fixture = try makeFixture()
+        defer { cleanUp(fixture) }
+
+        let primary = PhotoSearchBridgeServer(
+            socketPath: fixture.socketPath,
+            databasePath: fixture.dbPath,
+            hostKind: "daemon"
+        )
+        try primary.start()
+        defer { primary.stop() }
+        #expect(PhotoSearchBridgeLock.isHeld(forSocketPath: fixture.socketPath))
+
+        let duplicate = PhotoSearchBridgeServer(
+            socketPath: fixture.socketPath,
+            databasePath: fixture.dbPath,
+            hostKind: "daemon"
+        )
+        do {
+            try duplicate.start()
+            Issue.record("Expected duplicate bridge server start() to fail with EADDRINUSE")
+        } catch let error as POSIXError {
+            #expect(error.code == .EADDRINUSE)
+        }
+
+        let pong = try await sendSocketJSON(fixture.socketPath, json: #"{"op":"ping"}"#)
+        #expect(pong.ok)
+        #expect(pong.hostKind == "daemon")
+    }
+
+    @Test func unixSocketServerShutdownAndHandoffWorkOnlyForDaemon() async throws {
+        let fixture = try makeFixture()
+        defer { cleanUp(fixture) }
+
+        let appServer = PhotoSearchBridgeServer(
+            socketPath: fixture.socketPath,
+            databasePath: fixture.dbPath,
+            hostKind: "app",
+            allowShutdown: false
+        )
+        try appServer.start()
+        let rejected = try await sendSocketJSON(fixture.socketPath, json: #"{"op":"shutdown"}"#)
+        #expect(!rejected.ok)
+        #expect(rejected.hostKind == "app")
+        appServer.stop()
+        #expect(!PhotoSearchBridgeLock.isHeld(forSocketPath: fixture.socketPath))
+
+        let daemonServer = PhotoSearchBridgeServer(
+            socketPath: fixture.socketPath,
+            databasePath: fixture.dbPath,
+            hostKind: "daemon",
+            allowShutdown: true
+        )
+        try daemonServer.start()
+
+        let handedOff = PhotoSearchBridge.requestDaemonHandoff(
+            socketPath: fixture.socketPath,
+            waitTimeout: 2.0
+        )
+        #expect(handedOff)
+        #expect(!PhotoSearchBridgeLock.isHeld(forSocketPath: fixture.socketPath))
+
+        let replacement = PhotoSearchBridgeServer(
+            socketPath: fixture.socketPath,
+            databasePath: fixture.dbPath,
+            hostKind: "app"
+        )
+        try replacement.start()
+        defer { replacement.stop() }
+        let pong = try await sendSocketJSON(fixture.socketPath, json: #"{"op":"ping"}"#)
+        #expect(pong.ok)
+        #expect(pong.hostKind == "app")
+    }
+
+    @Test func unixSocketServerIdleExitFiresWhenIdle() async throws {
+        let fixture = try makeFixture()
+        defer { cleanUp(fixture) }
+
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fired = false
+            func mark() { lock.withLock { fired = true } }
+            var value: Bool { lock.withLock { fired } }
+        }
+
+        let flag = Flag()
+        let server = PhotoSearchBridgeServer(
+            socketPath: fixture.socketPath,
+            databasePath: fixture.dbPath,
+            hostKind: "daemon",
+            idleExitInterval: 0.35,
+            shouldIdleExit: { true },
+            idleExitHandler: { flag.mark() }
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while !flag.value && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        #expect(flag.value)
+    }
+
+    @Test func handlerRoutesIndexingControlOperations() async throws {
+        let fixture = try makeFixture()
+        defer { cleanUp(fixture) }
+
+        for (op, expectedOverride, expectedLoaded) in [
+            ("indexing-status", "auto", false),
+            ("indexing-start", "run_now", true),
+            ("indexing-stop", "auto", false),
+            ("indexing-resume", "auto", false),
+        ] {
+            let response = await PhotoSearchBridgeHandler.handle(
+                BridgeRequest(op: op),
+                databasePath: fixture.dbPath,
+                indexingRunner: { receivedOp in
+                    #expect(receivedOp == op)
+                    return BridgeIndexingStatus(
+                        override: expectedOverride,
+                        workerRunning: op == "indexing-start",
+                        status: op == "indexing-start" ? "running" : "waiting",
+                        stage: op == "indexing-start" ? "indexing" : "scheduled_overnight",
+                        message: "ok",
+                        pending: 10,
+                        annotated: 90,
+                        total: 100,
+                        ratePerHour: 12.0,
+                        providerId: "qwen-local-27b",
+                        providerName: "Local Qwen 27B",
+                        providerModel: "qwen3.8-27b-uncensored",
+                        isLocalModel: true,
+                        modelLoaded: expectedLoaded,
+                        overnightOnly: true,
+                        windowLabel: "02:00–07:00",
+                        scheduleAllowsNow: false,
+                        scheduleReason: "Outside overnight window.",
+                        updatedAt: nil
+                    )
+                }
+            )
+            #expect(response.ok)
+            #expect(response.indexing?.override == expectedOverride)
+            #expect(response.indexing?.modelLoaded == expectedLoaded)
+        }
     }
 }

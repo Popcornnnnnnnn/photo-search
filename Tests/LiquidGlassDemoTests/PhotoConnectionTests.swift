@@ -180,6 +180,28 @@ import Testing
         let corrupt = await PhotoConnectionService.cleanMacCheck(databaseFileExists: true) { false }
         #expect(corrupt == .index)
     }
+
+    @Test func readerSkipsModelProviderProbe() async throws {
+        let session = session()
+        defer { session.invalidateAndCancel() }
+        var offlineProvider = ModelProviderProfile.qwen4090
+        offlineProvider.baseURL = "https://connection-test.invalid/offline"
+        let healthyReader = try await PhotoConnectionService.check(
+            index: { true },
+            isReader: true,
+            provider: offlineProvider,
+            session: session
+        )
+        #expect(healthyReader == nil)
+
+        let missingIndex = try await PhotoConnectionService.check(
+            index: { false },
+            isReader: true,
+            provider: offlineProvider,
+            session: session
+        )
+        #expect(missingIndex == .index)
+    }
 }
 
 private final class ConnectionTestProtocol: URLProtocol, @unchecked Sendable {

@@ -192,10 +192,10 @@ final class PhotoIndexActivityStore {
     }
 
     func requestPhotosAccess() async throws {
-        guard let command = PhotoEncoderCommand.resolve(), command.last == "encoder-serve" else {
+        guard let command = PhotoEncoderCommand.cliCommand("authorize-photos") else {
             throw PhotoEncoderClient.Failure(message: "The Photo Search backend could not be found.")
         }
-        let arguments = Array(command.dropFirst().dropLast()) + ["authorize-photos"]
+        let arguments = Array(command.dropFirst())
         let executable = command[0]
         try await Task.detached(priority: .userInitiated) {
             let process = Process()

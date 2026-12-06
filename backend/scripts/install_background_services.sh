@@ -62,8 +62,8 @@ path.write_text(json.dumps(
 path.chmod(0o600)
 PY
 
-# The retired search page is unloaded so an existing install drops it.
-for label in com.popcornnn.photo-search.worker com.popcornnn.photo-search.network com.popcornnn.photo-search.web; do
+# The retired search page and secondary reader sync are unloaded so an existing install drops them.
+for label in com.popcornnn.photo-search.reader-sync com.popcornnn.photo-search.worker com.popcornnn.photo-search.network com.popcornnn.photo-search.web; do
     launchctl bootout "gui/$user_id/$label" 2>/dev/null || true
 done
 rm -f "$agent_dir/com.popcornnn.photo-search.web.plist"

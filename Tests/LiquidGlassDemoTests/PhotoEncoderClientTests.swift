@@ -37,6 +37,23 @@ import Testing
         #expect(response.event == "vector")
         #expect(response.vector == [1.5, 2.5])
     }
+
+    @Test func backendFieldIsParsedFromStatusAndLifecycleEvents() async throws {
+        let script = try StubHost.make(
+            replies: [
+                #"{"event":"status","loaded":true,"dimensions":2048,"resident_bytes":1320,"backend":"mlx-text-6bit"}"#,
+            ]
+        )
+        defer { StubHost.remove(script) }
+        let client = PhotoEncoderClient(command: ["/bin/zsh", script.path])
+        defer { client.shutdown() }
+
+        let response = try await client.send(.status) { _, _ in }
+
+        #expect(response.loaded == true)
+        #expect(response.residentBytes == 1320)
+        #expect(response.backend == "mlx-text-6bit")
+    }
     @Test func aSilentHostTimesOutAndTheNextSearchRestartsIt() async throws {
         let script = try StubHost.make(replies: [#"{"event":"status","loaded":false}"#], firstRequestHangs: true)
         defer { StubHost.remove(script) }
@@ -120,5 +137,85 @@ enum StubHost {
 
     static func remove(_ script: Script) {
         try? FileManager.default.removeItem(at: script.directory)
+    }
+}
+
+@Suite @MainActor struct PhotoEncoderStoreTests {
+    @Test func modelDescriptionReflectsQuantizedMLXBackend() async throws {
+        let script = try makeCommandDispatchingHost()
+        defer { StubHost.remove(script) }
+        let store = PhotoEncoderStore(
+            client: PhotoEncoderClient(command: ["/bin/zsh", script.path]),
+            idleTimeout: .seconds(60)
+        )
+        defer { store.shutdown() }
+
+        #expect(store.modelDescription == "Qwen3-VL-Embedding-2B · 2048 dimensions")
+        let ready = await store.prepare()
+        #expect(ready)
+        #expect(store.backend == "mlx-text-6bit")
+        #expect(store.modelDescription == "Qwen3-VL-Embedding-2B · 6-bit text (MLX) · 2048 dimensions")
+    }
+
+    @Test func idleAutoOffloadReleasesModelWhenIdleAndHonorsToggle() async throws {
+        let defaults = UserDefaults.standard
+        let hadPrevious = defaults.object(forKey: Prefs.offloadEncoderWhenIdle) != nil
+        let previousValue = defaults.bool(forKey: Prefs.offloadEncoderWhenIdle)
+        defer {
+            if hadPrevious {
+                defaults.set(previousValue, forKey: Prefs.offloadEncoderWhenIdle)
+            } else {
+                defaults.removeObject(forKey: Prefs.offloadEncoderWhenIdle)
+            }
+        }
+
+        let script = try makeCommandDispatchingHost()
+        defer { StubHost.remove(script) }
+        let store = PhotoEncoderStore(
+            client: PhotoEncoderClient(command: ["/bin/zsh", script.path]),
+            idleTimeout: .milliseconds(80)
+        )
+        defer { store.shutdown() }
+
+        store.offloadsWhenIdle = false
+        #expect(await store.prepare())
+        #expect(store.isReady)
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(store.isReady)
+
+        store.offloadsWhenIdle = true
+        _ = await store.embed("lake")
+        #expect(store.isReady)
+        try await Task.sleep(for: .milliseconds(180))
+        #expect(store.state == .offloaded)
+    }
+
+    private func makeCommandDispatchingHost() throws -> StubHost.Script {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("photo-search-store-stub-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent("stub-store-host.sh")
+        let body = """
+        #!/bin/zsh
+        while read -r line; do
+          case "$line" in
+            *'"load"'*)
+              print -r -- '{"event":"loaded","dimensions":2048,"reused":false,"resident_bytes":1320000000,"backend":"mlx-text-6bit"}'
+              ;;
+            *'"offload"'*)
+              print -r -- '{"event":"offloaded","dimensions":2048,"resident_bytes":0,"backend":"mlx-text-6bit"}'
+              ;;
+            *'"embed"'*)
+              print -r -- '{"event":"vector","dimensions":2048,"vector":[1.0,0.0]}'
+              ;;
+            *'"status"'*)
+              print -r -- '{"event":"status","loaded":true,"dimensions":2048,"resident_bytes":1320000000,"backend":"mlx-text-6bit"}'
+              ;;
+          esac
+        done
+        """
+        try body.write(to: URL(fileURLWithPath: path.path), atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path.path)
+        return StubHost.Script(directory: directory, path: path.path)
     }
 }

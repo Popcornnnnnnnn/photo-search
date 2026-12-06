@@ -9,6 +9,9 @@ import SwiftUI
 struct Main {
     static func main() {
         let args = CommandLine.arguments
+        if args.contains("--bridge-daemon") {
+            exit(PhotoSearchBridgeDaemon.run(args: args))
+        }
         if args.contains("--search-json") {
             exit(PhotoSearchBridgeHandler.runCLI(args: args))
         }
@@ -58,7 +61,7 @@ struct LiquidGlassDemoApp: App {
         // no File ▸ New Window duplicates and `openWindow(id:)` from the tray
         // always brings the same window to front.
         Window("Photo Search", id: "main") {
-            ContentView(encoder: appDelegate.encoder)
+            ContentView(encoder: appDelegate.encoder, sync: appDelegate.sync)
                 // Room for the sidebars + a padded main column on all sides.
                 .frame(minWidth: 820, minHeight: 560)
                 // Keep an accessible window name; the native toolbar hides its
@@ -139,31 +142,20 @@ private struct TrayMenu: View {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let encoder = PhotoEncoderStore()
+    let sync = PhotoSyncStore()
     private var bridge: PhotoSearchBridgeServer?
+    private var bridgeStartTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppLog.app.notice("Launched \(AppInfo.name, privacy: .public) \(AppInfo.versionString, privacy: .public)")
+        Task { await sync.pullIfNeeded() }
         let background = CommandLine.arguments.contains("--background")
             || ProcessInfo.processInfo.environment["PHOTO_SEARCH_BACKGROUND"] == "1"
         NSApp.setActivationPolicy(.regular)
         if let icon = AppIcon.make() {
             NSApp.applicationIconImage = icon
         }
-        let server = PhotoSearchBridgeServer(
-            encoder: encoder,
-            idleOffloadInterval: 600,
-            shouldIdleOffload: {
-                await MainActor.run {
-                    !NSApp.windows.contains { $0.isVisible && $0.title == "Photo Search" }
-                }
-            }
-        )
-        do {
-            try server.start()
-            bridge = server
-        } catch {
-            AppLog.app.error("Failed to start search bridge socket: \(error.localizedDescription, privacy: .public)")
-        }
+        startAppBridgeServer()
         if background {
             DispatchQueue.main.async {
                 for window in NSApp.windows {
@@ -177,9 +169,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        bridgeStartTask?.cancel()
+        bridgeStartTask = nil
         bridge?.stop()
         bridge = nil
         encoder.shutdown()
+    }
+
+    private func startAppBridgeServer() {
+        let socketPath = PhotoSearchBridge.defaultSocketPath
+        if PhotoSearchBridgeLock.isHeld(forSocketPath: socketPath) {
+            // A headless bridge daemon is running (e.g., started by Raycast).
+            // Hand off ownership off the main thread so the window opens immediately.
+            bridgeStartTask = Task { @MainActor [weak self] in
+                _ = await Task.detached(priority: .utility) {
+                    PhotoSearchBridge.requestDaemonHandoff(socketPath: socketPath)
+                }.value
+                guard let self, !Task.isCancelled else { return }
+                self.bindAppBridgeServer(socketPath: socketPath)
+            }
+        } else {
+            bindAppBridgeServer(socketPath: socketPath)
+        }
+    }
+
+    private func bindAppBridgeServer(socketPath: String) {
+        let server = PhotoSearchBridgeServer(
+            socketPath: socketPath,
+            encoder: encoder,
+            hostKind: "app",
+            idleOffloadInterval: 600,
+            shouldIdleOffload: {
+                await MainActor.run {
+                    !NSApp.windows.contains { $0.isVisible && $0.title == "Photo Search" }
+                }
+            }
+        )
+        do {
+            try server.start()
+            bridge = server
+        } catch {
+            AppLog.app.error("Failed to start search bridge socket: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     // Keep the app running after its last window closes (standard macOS behavior):
@@ -221,20 +252,6 @@ enum Snapshot {
         let store = ThemeStore()
         let nsAppearance = NSAppearance(named: dark ? .darkAqua : .aqua)
 
-        if view == "connection-model" || view == "connection-index" {
-            let issue: PhotoConnectionIssue = view == "connection-model" ? .model("Qwen 4090") : .index
-            let notice = PhotoConnectionNotice(issue: issue, isChecking: false, onRetry: {}, onSettings: {})
-                .padding(24)
-                .frame(maxWidth: 640)
-                .frame(maxWidth: .infinity, alignment: .bottom)
-                .frame(width: size.width)
-                .background(store.background)
-                .environment(store)
-                .environment(\.colorScheme, scheme)
-            PNGRenderer.write(notice, to: path, scale: 2, label: "connection notice", appearance: nsAppearance)
-            return
-        }
-
         if view == "about" {
             // The About panel at its intrinsic size (no window to match).
             let about = AboutView()
@@ -246,28 +263,7 @@ enum Snapshot {
             return
         }
 
-        if view == "sidebar" {
-            // The library sidebar alone, at its default width, so the footer
-            // status can be checked without opening a window.
-            let sidebar = PhotoSidebar(store: PhotoSearchStore(),
-                                       activity: PhotoIndexActivityStore().activity,
-                                       ui: UIState(),
-                                       onRandomBrowse: {}, onReview: {})
-                .frame(width: Layout.leftSidebarWidth, height: size.height)
-                .background(store.background)
-                .environment(store)
-                .environment(\.colorScheme, scheme)
-            PNGRenderer.write(sidebar, to: path, scale: 2, label: "sidebar", appearance: nsAppearance)
-            return
-        }
-
-        let content = ContentView(
-            windowMaterial: nil,
-            showsOnboarding: false,
-            showsPointerEffects: false,
-            startsInLibrary: view == "library" || view == "indexing",
-            opensSettingsSection: view == "indexing" ? .indexing : nil
-        )
+        let content = ContentView(windowMaterial: nil, showsOnboarding: false)
             .frame(width: size.width, height: size.height)
             .background(store.background)
             .environment(store)

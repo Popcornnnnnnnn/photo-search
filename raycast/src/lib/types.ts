@@ -11,8 +11,25 @@ export type PhotoTimeFilter = "all" | "last30Days" | "thisYear" | "lastYear";
 
 export type SearchMode = "hybrid" | "lexical";
 
+export type DefaultPhotoAction =
+  | "openInApplePhotos"
+  | "openInPhotoSearch"
+  | "inspect"
+  | "copyImage"
+  | "quickLook";
+
 export interface BridgeRequest {
-  op: "ping" | "search" | "load" | "offload" | "open-in-photos";
+  op:
+    | "ping"
+    | "search"
+    | "load"
+    | "offload"
+    | "open-in-photos"
+    | "indexing-status"
+    | "indexing-start"
+    | "indexing-stop"
+    | "indexing-resume"
+    | "shutdown";
   query?: string;
   section?: PhotoSection;
   time?: PhotoTimeFilter;
@@ -62,10 +79,35 @@ export interface BridgePhotoItem {
   canOpenInPhotos: boolean;
 }
 
+export interface BridgeIndexingStatus {
+  syncRole?: "writer" | "reader" | "none" | string | null;
+  override: "auto" | "run_now" | "paused" | string;
+  workerRunning: boolean;
+  status: string;
+  stage: string;
+  message: string;
+  pending: number;
+  annotated: number;
+  total: number;
+  ratePerHour?: number | null;
+  providerId: string;
+  providerName: string;
+  providerModel: string;
+  isLocalModel: boolean;
+  modelLoaded: boolean;
+  modelState?: "loaded" | "loading" | "unloaded" | string | null;
+  overnightOnly: boolean;
+  windowLabel: string;
+  scheduleAllowsNow: boolean;
+  scheduleReason: string;
+  updatedAt?: string | null;
+}
+
 export interface BridgeResponse {
   ok: boolean;
   protocolVersion: number;
   appVersion?: string | null;
+  hostKind?: "daemon" | "app" | string | null;
   error?: string | null;
   databaseAvailable?: boolean | null;
   mode?: string | null;
@@ -74,6 +116,7 @@ export interface BridgeResponse {
   elapsedMs?: number | null;
   stats?: BridgeStats | null;
   encoder?: BridgeEncoderStatus | null;
+  indexing?: BridgeIndexingStatus | null;
   notice?: string | null;
   noticeTitle?: string | null;
   items?: BridgePhotoItem[] | null;
@@ -81,6 +124,7 @@ export interface BridgeResponse {
 
 export interface ExtensionPreferences {
   searchMode: SearchMode;
+  defaultPhotoAction?: DefaultPhotoAction;
   autoStartCompanion: boolean;
   appPath?: string;
   resultLimit: string;

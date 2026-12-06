@@ -5,25 +5,46 @@ import {
   Detail,
   Icon,
   Keyboard,
+  getPreferenceValues,
   open,
 } from "@raycast/api";
 import { pathToFileURL } from "node:url";
 import { copyItemImage, openItemInPhotos } from "../lib/actions";
 import {
+  orderPhotoActions,
+  resolveDefaultPhotoAction,
+} from "../lib/photoActions";
+import {
   buildDeepLink,
   copyableImagePath,
   previewImagePath,
 } from "../lib/protocol";
-import type { BridgePhotoItem } from "../lib/types";
+import type {
+  BridgePhotoItem,
+  DefaultPhotoAction,
+  ExtensionPreferences,
+} from "../lib/types";
 
 export interface PhotoDetailProps {
   item: BridgePhotoItem;
 }
 
 export function PhotoDetail({ item }: PhotoDetailProps) {
+  const prefs = getPreferenceValues<ExtensionPreferences>();
+  const defaultPhotoAction = resolveDefaultPhotoAction(
+    prefs.defaultPhotoAction,
+  );
   const previewPath = previewImagePath(item);
   const copyPath = copyableImagePath(item);
   const revealPath = previewPath || copyPath;
+  const orderedPhotoActions = item.isVideo
+    ? []
+    : orderPhotoActions(defaultPhotoAction, {
+        canOpenInPhotos: item.canOpenInPhotos,
+        hasPreview: Boolean(previewPath),
+        includeInspect: false,
+        includeQuickLook: false,
+      });
   const title = item.shortCaption || item.filename;
   const safeAlt = title.replace(/[[\]]/g, "");
 
@@ -124,27 +145,58 @@ export function PhotoDetail({ item }: PhotoDetailProps) {
                 ) : null}
               </>
             ) : (
-              <>
-                <Action
-                  title="Copy Image"
-                  icon={Icon.Clipboard}
-                  onAction={() => void copyItemImage(item)}
-                />
-                <Action
-                  title="Open in Photo Search"
-                  icon={Icon.AppWindow}
-                  shortcut={{ modifiers: ["cmd"], key: "return" }}
-                  onAction={() => open(buildDeepLink("asset", { id: item.id }))}
-                />
-                {item.canOpenInPhotos ? (
-                  <Action
-                    title="Open in Apple Photos"
-                    icon={Icon.Image}
-                    shortcut={Keyboard.Shortcut.Common.Open}
-                    onAction={() => void openItemInPhotos(item)}
-                  />
-                ) : null}
-              </>
+              orderedPhotoActions.map(
+                (action: DefaultPhotoAction, index: number) => {
+                  switch (action) {
+                    case "openInApplePhotos":
+                      return (
+                        <Action
+                          key={action}
+                          title="Open in Apple Photos"
+                          icon={Icon.Image}
+                          shortcut={
+                            index === 0
+                              ? undefined
+                              : Keyboard.Shortcut.Common.Open
+                          }
+                          onAction={() => void openItemInPhotos(item)}
+                        />
+                      );
+                    case "openInPhotoSearch":
+                      return (
+                        <Action
+                          key={action}
+                          title="Open in Photo Search"
+                          icon={Icon.AppWindow}
+                          shortcut={
+                            index === 0 || index === 1
+                              ? undefined
+                              : { modifiers: ["cmd", "shift"], key: "return" }
+                          }
+                          onAction={() =>
+                            void open(buildDeepLink("asset", { id: item.id }))
+                          }
+                        />
+                      );
+                    case "copyImage":
+                      return (
+                        <Action
+                          key={action}
+                          title="Copy Image"
+                          icon={Icon.Clipboard}
+                          shortcut={
+                            index === 0
+                              ? undefined
+                              : Keyboard.Shortcut.Common.Copy
+                          }
+                          onAction={() => void copyItemImage(item)}
+                        />
+                      );
+                    default:
+                      return null;
+                  }
+                },
+              )
             )}
           </ActionPanel.Section>
           <ActionPanel.Section>

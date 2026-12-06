@@ -865,7 +865,7 @@ struct PhotoInspector: View {
                     }
                     .buttonStyle(HoverButtonStyle())
                     if showsThumbnail {
-                        PhotoThumbnailView(path: photo.thumbnailPath, contentMode: .fit)
+                        PhotoThumbnailView(path: photo.thumbnailPath, assetID: photo.id, contentMode: .fit)
                             .frame(maxWidth: .infinity)
                             .frame(height: 180)
                             .background(theme.panel.opacity(0.4))
@@ -1333,6 +1333,7 @@ struct PhotoOneUpView: View {
             path: !photo.isVideo && FileManager.default.fileExists(atPath: photo.filePath)
                 ? photo.filePath
                 : photo.thumbnailPath,
+            assetID: photo.id,
             contentMode: .fit,
             maxPixelSize: 3200,
             rotationDegrees: Double(turns * 90),

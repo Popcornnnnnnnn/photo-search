@@ -24,7 +24,7 @@ class EncoderServerTests(unittest.TestCase):
         events = []
         with patch.object(encoder_server, "_emit", side_effect=events.append), \
              patch.object(encoder_server, "is_loaded", return_value=False), \
-             patch.object(encoder_server, "load_local_embedder") as loader, \
+             patch.object(encoder_server, "load_query_embedder") as loader, \
              patch.object(encoder_server, "embed_query", return_value=(1.0,)):
             encoder_server._embed("约会")
         loader.assert_called_once()
@@ -33,7 +33,23 @@ class EncoderServerTests(unittest.TestCase):
     def test_empty_text_is_rejected_without_loading(self):
         events = []
         with patch.object(encoder_server, "_emit", side_effect=events.append), \
-             patch.object(encoder_server, "load_local_embedder") as loader:
+             patch.object(encoder_server, "load_query_embedder") as loader:
             encoder_server._embed("   ")
         loader.assert_not_called()
         self.assertEqual([event["event"] for event in events], ["error"])
+
+    def test_load_and_offload_include_backend_metadata(self):
+        events = []
+        with patch.object(encoder_server, "_emit", side_effect=events.append), \
+             patch.object(encoder_server, "is_loaded", return_value=False), \
+             patch.object(encoder_server, "load_query_embedder"), \
+             patch.object(encoder_server, "unload_query_embedder"), \
+             patch.object(encoder_server, "query_resident_bytes", side_effect=[1234, 0]), \
+             patch.object(encoder_server, "query_encoder_backend", return_value="mlx-4bit-text"):
+            encoder_server._load()
+            encoder_server._offload()
+        self.assertEqual([e["event"] for e in events], ["loaded", "offloaded"])
+        self.assertEqual(events[0]["backend"], "mlx-4bit-text")
+        self.assertEqual(events[0]["resident_bytes"], 1234)
+        self.assertEqual(events[1]["backend"], "mlx-4bit-text")
+        self.assertEqual(events[1]["resident_bytes"], 0)

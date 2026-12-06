@@ -26,11 +26,15 @@ import Foundation
 
 @Suite struct ModelProviderSettingsTests {
     @MainActor
-    @Test func defaultsToPrivateQwenProvider() {
+    @Test func defaultsToLocalQwen27BWithOvernightSchedule() {
         let settings = ModelProviderSettings(configuration: .default)
-        #expect(settings.activeProvider?.id == "qwen-4090")
-        #expect(settings.activeProvider?.requiresTailscale == true)
+        #expect(settings.activeProvider?.id == "qwen-local-35b-a3b")
+        #expect(settings.activeProvider?.model == "qwen3.5-35b-a3b-uncensored")
+        #expect(settings.activeProvider?.requiresTailscale == false)
+        #expect(settings.activeProvider?.isOnDemandLocalModel == true)
         #expect(settings.configuration.reprocessExisting == false)
+        #expect(settings.configuration.resolvedIndexingSchedule.overnightOnly == true)
+        #expect(settings.configuration.resolvedIndexingSchedule.windowLabel == "02:00–07:00")
     }
 
     @MainActor
@@ -38,8 +42,8 @@ import Foundation
         let settings = ModelProviderSettings(configuration: .default)
         settings.beginAddingProvider()
         #expect(settings.configuration.providers.count == 1)
-        #expect(settings.configuration.activeProviderID == "qwen-4090")
-        #expect(settings.draftProvider?.id != "qwen-4090")
+        #expect(settings.configuration.activeProviderID == "qwen-local-35b-a3b")
+        #expect(settings.draftProvider?.id != "qwen-local-35b-a3b")
         settings.cancelEditing()
         #expect(settings.configuration.providers.count == 1)
     }
@@ -47,9 +51,9 @@ import Foundation
     @MainActor
     @Test func editingUsesDetachedDraftUntilSaved() {
         let settings = ModelProviderSettings(configuration: .default)
-        settings.beginEditingProvider(.qwen4090)
+        settings.beginEditingProvider(.localQwen27B)
         settings.draftProvider?.name = "Changed Draft"
-        #expect(settings.configuration.providers[0].name == "Qwen 4090")
+        #expect(settings.configuration.providers[0].name == "Local Qwen3.5 35B-A3B")
     }
 
     @Test func providerConfigurationRoundTripsSnakeCaseFile() throws {
@@ -59,5 +63,6 @@ import Foundation
         let json = String(decoding: data, as: UTF8.self)
         #expect(json.contains("active_provider_id"))
         #expect(json.contains("base_url"))
+        #expect(json.contains("indexing_schedule"))
     }
 }

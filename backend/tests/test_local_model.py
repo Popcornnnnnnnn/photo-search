@@ -3,12 +3,29 @@ import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
-from photo_search.local_model import ensure_local_model, uses_lm_studio
-from photo_search.providers import ModelProvider, default_provider
-from photo_search.worker import _confirm_model_reachable, select_processing_provider
+from photo_search.local_model import (
+    ensure_local_model,
+    in_time_window,
+    indexing_window_decision,
+    is_local_model_loaded,
+    load_indexing_override,
+    local_model_state,
+    save_indexing_override,
+    unload_local_model,
+    uses_lm_studio,
+)
+from photo_search.providers import IndexingSchedule, ModelProvider, default_provider
+from photo_search.worker import (
+    _confirm_model_reachable,
+    resume_indexing_schedule,
+    select_processing_provider,
+    start_indexing_now,
+    stop_indexing_now,
+)
 from photo_search.qwen import ModelProviderError
 
 
@@ -66,8 +83,17 @@ class LocalModelTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'does not support images'):
             self.prepare()
 
+    def test_default_provider_is_local_qwen_27b(self):
+        provider = default_provider()
+        self.assertEqual(provider.id, 'qwen-local-35b-a3b')
+        self.assertEqual(provider.model, 'qwen3.5-35b-a3b-uncensored')
+        self.assertFalse(provider.requires_tailscale)
+        self.assertTrue(uses_lm_studio(provider))
+
     def test_cloud_tunnel_and_other_servers_are_not_started(self):
-        excluded = [default_provider(), replace(self.provider, kind='cloud'),
+        remote = ModelProvider('qwen-4090', 'Qwen 4090', 'local', 'http://127.0.0.1:18000/v1',
+                               'qwen3.8-27b-fp8', 'qwen-vlm', requires_tailscale=True)
+        excluded = [remote, replace(self.provider, kind='cloud'),
                     replace(self.provider, requires_tailscale=True)]
         excluded += [replace(self.provider, base_url=url) for url in [
             'http://remote.example:1234/v1', 'http://127.0.0.1:18000/v1',
@@ -101,7 +127,8 @@ class LocalModelTests(unittest.TestCase):
             self.assertEqual(client.return_value.models.call_count, 3)
 
     def test_preferred_remote_recovers_on_the_next_batch(self):
-        preferred = default_provider()
+        preferred = ModelProvider('qwen-4090', 'Qwen 4090', 'local', 'http://127.0.0.1:18000/v1',
+                                  'qwen3.8-27b-fp8', 'qwen-vlm', requires_tailscale=True)
         state = {}
         with patch('photo_search.worker.write_worker_status'), \
              patch('photo_search.worker._confirm_model_reachable') as probe:
@@ -119,8 +146,10 @@ class LocalModelTests(unittest.TestCase):
             probe.assert_not_called()
 
     def test_fallback_cannot_send_photos_to_another_host(self):
+        preferred = ModelProvider('qwen-4090', 'Qwen 4090', 'local', 'http://127.0.0.1:18000/v1',
+                                  'qwen3.8-27b-fp8', 'qwen-vlm', requires_tailscale=True)
         with self.assertRaisesRegex(ValueError, 'local LM Studio'):
-            select_processing_provider(default_provider(), replace(self.provider, base_url='https://remote.invalid/v1'), {})
+            select_processing_provider(preferred, replace(self.provider, base_url='https://remote.invalid/v1'), {})
 
     def test_successful_cli_exit_must_actually_load_model(self):
         def no_load(command, **kwargs):
@@ -134,3 +163,162 @@ class LocalModelTests(unittest.TestCase):
              patch('photo_search.local_model.subprocess.run', side_effect=no_load):
             with self.assertRaisesRegex(RuntimeError, 'did not load'):
                 ensure_local_model(self.provider)
+
+    def test_overnight_window_handles_daytime_wraparound_idle_and_power(self):
+        schedule = IndexingSchedule(overnight_only=True, start_hour=2, end_hour=7,
+                                    min_idle_seconds=300, require_ac_power=True)
+        self.assertTrue(in_time_window(23, 23, 7))
+        self.assertTrue(in_time_window(4, 23, 7))
+        self.assertFalse(in_time_window(14, 23, 7))
+
+        # Daytime is deferred
+        allowed, reason = indexing_window_decision(
+            schedule, now=datetime(2026, 6, 1, 14, 30), idle_seconds=900, on_ac_power=True, battery_percent=100
+        )
+        self.assertFalse(allowed)
+        self.assertIn('02:00–07:00', reason)
+
+        # Overnight but user actively typing/moving mouse is deferred
+        allowed, reason = indexing_window_decision(
+            schedule, now=datetime(2026, 6, 1, 3, 15), idle_seconds=45, on_ac_power=True, battery_percent=100
+        )
+        self.assertFalse(allowed)
+        self.assertIn('Mac is active', reason)
+
+        # Overnight + idle but unplugged on battery is deferred when AC required
+        allowed, reason = indexing_window_decision(
+            schedule, now=datetime(2026, 6, 1, 3, 15), idle_seconds=600, on_ac_power=False, battery_percent=80
+        )
+        self.assertFalse(allowed)
+        self.assertIn('AC power', reason)
+
+        # Overnight + idle + AC power is allowed
+        allowed, _ = indexing_window_decision(
+            schedule, now=datetime(2026, 6, 1, 3, 15), idle_seconds=600, on_ac_power=True, battery_percent=100
+        )
+        self.assertTrue(allowed)
+
+        # Forced env override bypasses schedule
+        with patch.dict('os.environ', {'PHOTO_SEARCH_FORCE_LOCAL_MODEL': '1'}):
+            allowed, _ = indexing_window_decision(
+                schedule, now=datetime(2026, 6, 1, 14, 30), idle_seconds=0, on_ac_power=False, battery_percent=20
+            )
+            self.assertTrue(allowed)
+
+    def test_unload_local_model_only_unloads_configured_model_when_loaded(self):
+        self.loaded = True
+        with patch('photo_search.local_model.APP_HOME', self.root), \
+             patch('photo_search.local_model.ensure_app_dirs'), \
+             patch('photo_search.local_model.Path.is_file', return_value=True), \
+             patch('photo_search.local_model.subprocess.run', side_effect=self.run_lms):
+            self.assertTrue(unload_local_model(self.provider))
+        self.assertEqual([c[0] for c in self.calls], ['ps', 'unload'])
+        self.assertEqual(self.calls[1], ['unload', self.provider.model])
+
+    def test_indexing_override_run_now_and_paused_precedence(self):
+        schedule = IndexingSchedule(overnight_only=True, start_hour=2, end_hour=7,
+                                    min_idle_seconds=300, require_ac_power=True)
+        with patch('photo_search.local_model.APP_HOME', self.root), \
+             patch('photo_search.local_model.ensure_app_dirs'):
+            self.assertEqual(load_indexing_override(), 'auto')
+
+            save_indexing_override('run_now')
+            self.assertEqual(load_indexing_override(), 'run_now')
+            allowed, reason = indexing_window_decision(
+                schedule, now=datetime(2026, 6, 1, 14, 30), idle_seconds=0, on_ac_power=False, battery_percent=20
+            )
+            self.assertTrue(allowed)
+            self.assertIn('Started manually', reason)
+
+            save_indexing_override('paused')
+            allowed, reason = indexing_window_decision(
+                schedule, now=datetime(2026, 6, 1, 3, 15), idle_seconds=900, on_ac_power=True, battery_percent=100
+            )
+            self.assertFalse(allowed)
+            self.assertIn('Paused manually', reason)
+
+            save_indexing_override('auto')
+            self.assertEqual(load_indexing_override(), 'auto')
+            self.assertFalse((self.root / 'indexing-override.json').exists())
+
+    def test_is_local_model_loaded_reads_api_v0_state(self):
+        class FakeResponse:
+            def __init__(self, body):
+                self.body = json.dumps(body).encode('utf-8')
+
+            def read(self):
+                return self.body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch('photo_search.local_model.APP_HOME', self.root), \
+             patch('photo_search.local_model._read_managed_llama_pid', return_value=None), \
+             patch('photo_search.local_model.urllib.request.urlopen',
+                   return_value=FakeResponse({'data': [{'id': self.provider.model, 'state': 'not-loaded'}]})):
+            self.assertEqual(local_model_state(self.provider), 'unloaded')
+            self.assertFalse(is_local_model_loaded(self.provider))
+
+        with patch('photo_search.local_model.APP_HOME', self.root), \
+             patch('photo_search.local_model._read_managed_llama_pid', return_value=None), \
+             patch('photo_search.local_model.urllib.request.urlopen',
+                   return_value=FakeResponse({'data': [{'id': self.provider.model, 'state': 'loading'}]})):
+            self.assertEqual(local_model_state(self.provider), 'loading')
+            self.assertFalse(is_local_model_loaded(self.provider))
+
+        with patch('photo_search.local_model.APP_HOME', self.root), \
+             patch('photo_search.local_model._read_managed_llama_pid', return_value=None), \
+             patch('photo_search.local_model.urllib.request.urlopen',
+                   return_value=FakeResponse({'data': [{'id': self.provider.model, 'state': 'loaded'}]})):
+            self.assertEqual(local_model_state(self.provider), 'loaded')
+            self.assertTrue(is_local_model_loaded(self.provider))
+
+    def test_start_stop_and_resume_indexing_control_lifecycle(self):
+        schedule = IndexingSchedule(overnight_only=True, start_hour=2, end_hour=7,
+                                    min_idle_seconds=300, require_ac_power=True)
+        status_path = self.root / 'worker-status.json'
+        lock_path = self.root / 'worker.lock'
+        with patch('photo_search.local_model.APP_HOME', self.root), \
+             patch('photo_search.local_model.ensure_app_dirs'), \
+             patch('photo_search.worker.APP_HOME', self.root), \
+             patch('photo_search.worker.WORKER_STATUS_PATH', status_path), \
+             patch('photo_search.worker.LOCK_PATH', lock_path), \
+             patch('photo_search.worker.ensure_app_dirs'), \
+             patch('photo_search.worker._read_sync_role', return_value='writer'), \
+             patch('photo_search.worker.load_provider', return_value=self.provider), \
+             patch('photo_search.worker.load_indexing_schedule', return_value=schedule), \
+             patch('photo_search.worker.unload_local_model', return_value=True) as unload_mock, \
+             patch('photo_search.worker.local_model_state', side_effect=['unloaded', 'loading', 'unloaded', 'unloaded', 'unloaded']), \
+             patch('photo_search.worker._kickstart_worker_agent', return_value=True) as kick_mock, \
+             patch('photo_search.worker._stop_running_worker_process', return_value=True) as stop_mock:
+            # Start immediately sets run_now, marks loading_model, and kickstarts worker non-blockingly.
+            started = start_indexing_now()
+            self.assertEqual(started['override'], 'run_now')
+            self.assertEqual(started['stage'], 'loading_model')
+            self.assertEqual(started['model_state'], 'loading')
+            kick_mock.assert_called_once()
+
+            # Stop outside overnight window returns to 'auto' (preserves overnight schedule) and unloads model.
+            with patch('photo_search.worker.in_time_window', return_value=False), \
+                 patch('photo_search.worker.indexing_window_decision', return_value=(False, 'Outside overnight window.')):
+                stopped_day = stop_indexing_now()
+            self.assertEqual(stopped_day['override'], 'auto')
+            self.assertEqual(stopped_day['stage'], 'scheduled_overnight')
+            stop_mock.assert_called_once()
+            unload_mock.assert_called_once_with(self.provider)
+
+            # Stop inside overnight window sets 'paused' even when active/on battery so launchd won't reload.
+            with patch('photo_search.worker.in_time_window', return_value=True), \
+                 patch('photo_search.worker.indexing_window_decision', return_value=(False, 'Mac is active.')):
+                stopped_night = stop_indexing_now()
+            self.assertEqual(stopped_night['override'], 'paused')
+            self.assertEqual(stopped_night['stage'], 'paused_manual')
+
+            # Resume clears manual pause back to 'auto'.
+            with patch('photo_search.worker.indexing_window_decision', return_value=(False, 'Outside overnight window.')):
+                resumed = resume_indexing_schedule()
+            self.assertEqual(resumed['override'], 'auto')
+            self.assertEqual(resumed['stage'], 'scheduled_overnight')

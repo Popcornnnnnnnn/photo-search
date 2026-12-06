@@ -31,11 +31,14 @@ class WorkerStatusTests(unittest.TestCase):
                     "Database": db, "start_heartbeat": lambda: None,
                     "write_worker_status": None, "uses_lm_studio": not offline_fallback,
                     "load_embedding_status": {"status": "complete"}, "embedding_count": 1,
+                    "load_indexing_override": "auto", "unload_local_model": False,
+                    "indexing_window_decision": (True, "Test window active."),
                 }.items():
                     stack.enter_context(patch.object(worker, name, return_value=value))
                 probe = stack.enter_context(patch.object(worker, "_confirm_model_reachable",
                     side_effect=ModelProviderError("provider unavailable") if offline_fallback else None))
                 stack.enter_context(patch.object(worker, "LOCK_PATH", Path(tmp) / "worker.lock"))
+                stack.enter_context(patch.object(worker, "PID_PATH", Path(tmp) / "worker.pid"))
                 stack.enter_context(patch.object(worker, "pending_annotation_assets",
                     side_effect=[[{"id": "pending"}], []] if has_annotations else [[]]))
                 stack.enter_context(patch.object(worker, "pending_embedding_count", side_effect=[1, 0]))
