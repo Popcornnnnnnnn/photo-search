@@ -71,6 +71,7 @@ payload = {
     "Label": "com.popcornnn.photo-search.reader-sync",
     "ProcessType": "Background",
     "LowPriorityIO": True,
+    "MaterializeDatalessFiles": True,
     "EnvironmentVariables": env,
     "ProgramArguments": [str(project / ".venv/bin/photo-search"), "sync-pull"],
     "RunAtLoad": True,

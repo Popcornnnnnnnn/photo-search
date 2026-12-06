@@ -14,11 +14,15 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+import ctypes
+import errno
 import fcntl
 import gzip
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -36,6 +40,9 @@ PHOTO_SOURCE_KINDS = ("apple-photos", "apple-photos-full", "apple-photos-benchma
 DEFAULT_COMPACT_DELTA_LIMIT = 50
 STRIPPED_METADATA_KEYS = frozenset({"preview_mtime_ns", "preview_size", "original_path"})
 APPLY_BATCH_SIZE = 250
+_IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES = 3
+_IOPOL_SCOPE_PROCESS = 0
+_IOPOL_MATERIALIZE_DATALESS_FILES_ON = 2
 
 
 def _now_iso() -> str:
@@ -61,6 +68,52 @@ def _sha256_file(path: Path) -> str:
 
 def _icloud_placeholder(path: Path) -> Path:
     return path.parent / f".{path.name}.icloud"
+
+
+def _enable_dataless_materialization() -> bool:
+    """Allow this process to materialize APFS FileProvider dataless iCloud files on macOS.
+
+    macOS launchd defaults LaunchAgents to IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+    which causes read(2) on undownloaded iCloud Drive files to fail with EDEADLK
+    (Errno 11). Enabling materialization lets FileProvider fault chunks in cleanly.
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        setiopolicy = libsystem.setiopolicy_np
+        setiopolicy.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        setiopolicy.restype = ctypes.c_int
+        return (
+            setiopolicy(
+                _IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+                _IOPOL_SCOPE_PROCESS,
+                _IOPOL_MATERIALIZE_DATALESS_FILES_ON,
+            )
+            == 0
+        )
+    except (OSError, AttributeError):
+        return False
+
+
+def _is_edeadlk(exc: BaseException) -> bool:
+    return isinstance(exc, OSError) and exc.errno == errno.EDEADLK
+
+
+def _request_icloud_download(path: Path) -> None:
+    """Best-effort nudge to macOS FileProvider / CloudDocs to download a dataless file."""
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.run(
+            ["brctl", "download", str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -696,17 +749,28 @@ def _sync_pull_locked(
     resolve_photos: bool,
     resolver: Callable[[list[str]], dict[str, str]] | None,
 ) -> dict[str, Any]:
+    _enable_dataless_materialization()
     manifest_path = target_dir / "manifest.json"
-    if not manifest_path.is_file():
-        if _icloud_placeholder(manifest_path).is_file():
+    try:
+        if not manifest_path.is_file():
+            if _icloud_placeholder(manifest_path).is_file():
+                return {
+                    "status": "waiting_for_icloud_download",
+                    "missing_or_incomplete": ["manifest.json"],
+                    "sync_dir": str(target_dir),
+                }
+            return {"status": "not_initialized", "sync_dir": str(target_dir)}
+
+        manifest = _read_manifest(target_dir)
+    except OSError as exc:
+        if _is_edeadlk(exc):
+            _request_icloud_download(manifest_path)
             return {
                 "status": "waiting_for_icloud_download",
                 "missing_or_incomplete": ["manifest.json"],
                 "sync_dir": str(target_dir),
             }
-        return {"status": "not_initialized", "sync_dir": str(target_dir)}
-
-    manifest = _read_manifest(target_dir)
+        raise
     assert manifest is not None
     writer_id = str(manifest["writer_id"])
     latest_seq = int(manifest["latest_seq"])
@@ -753,17 +817,24 @@ def _sync_pull_locked(
             "resolve_photos": resolve_stats,
         }
 
-    # Verify every chunk exists locally (not an .icloud placeholder) and matches SHA-256
-    # before mutating SQLite.
+    # Verify every chunk exists locally (not an .icloud placeholder or unreadable
+    # FileProvider dataless stub) and matches SHA-256 before mutating SQLite.
     missing_or_incomplete: list[str] = []
     for entry in chunks:
         rel_path = str(entry["path"])
         chunk_path = target_dir / rel_path
-        if _icloud_placeholder(chunk_path).is_file() or not chunk_path.is_file():
-            missing_or_incomplete.append(rel_path)
-            continue
-        if _sha256_file(chunk_path) != entry["sha256"]:
-            missing_or_incomplete.append(rel_path)
+        try:
+            if _icloud_placeholder(chunk_path).is_file() or not chunk_path.is_file():
+                missing_or_incomplete.append(rel_path)
+                continue
+            if _sha256_file(chunk_path) != entry["sha256"]:
+                missing_or_incomplete.append(rel_path)
+        except OSError as exc:
+            if _is_edeadlk(exc):
+                _request_icloud_download(chunk_path)
+                missing_or_incomplete.append(rel_path)
+                continue
+            raise
 
     if missing_or_incomplete:
         return {
@@ -895,8 +966,16 @@ def _sync_pull_locked(
 
 
 def sync_status(db: Database, *, sync_dir: Path | None = None) -> dict[str, Any]:
+    _enable_dataless_materialization()
     target_dir = resolve_sync_dir(sync_dir)
-    manifest = _read_manifest(target_dir)
+    try:
+        manifest = _read_manifest(target_dir)
+    except OSError as exc:
+        if _is_edeadlk(exc):
+            _request_icloud_download(target_dir / "manifest.json")
+            manifest = None
+        else:
+            raise
     placeholders = ",".join("?" for _ in PHOTO_SOURCE_KINDS)
     counts = db.conn.execute(
         f"""
