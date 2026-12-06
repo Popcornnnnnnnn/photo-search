@@ -403,6 +403,7 @@ class SyncStoreTests(unittest.TestCase):
         )
         plist_data = plistlib.loads(plist_path.read_bytes())
         self.assertEqual(plist_data["Label"], "com.popcornnn.photo-search.reader-sync")
+        self.assertTrue(plist_data["MaterializeDatalessFiles"])
         self.assertEqual(plist_data["ProgramArguments"][-1], "sync-pull")
         self.assertEqual(plist_data["StartInterval"], 300)
         self.assertEqual(plist_data["ThrottleInterval"], 15)
@@ -437,3 +438,49 @@ class SyncStoreTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(forced.returncode, 0)
+
+    def test_sync_pull_waits_gracefully_on_dataless_edeadlk_chunk(self):
+        import errno
+        from unittest.mock import patch
+
+        self._add_photo(self.writer_db, "a1", caption="ocean waves", cloud_id="CLOUD-1")
+        pushed = sync_push(self.writer_db, sync_dir=self.sync_dir)
+        self.assertEqual(pushed["status"], "pushed_snapshot")
+
+        with (
+            patch("photo_search.sync_store._enable_dataless_materialization", return_value=True),
+            patch(
+                "photo_search.sync_store._sha256_file",
+                side_effect=OSError(errno.EDEADLK, "Resource deadlock avoided"),
+            ),
+            patch("photo_search.sync_store._request_icloud_download") as req_dl,
+        ):
+            res = sync_pull(self.reader_db, sync_dir=self.sync_dir, resolve_photos=False)
+
+        self.assertEqual(res["status"], "waiting_for_icloud_download")
+        self.assertEqual(res["missing_or_incomplete"], [pushed["chunk_path"]])
+        req_dl.assert_called_once_with(self.sync_dir / pushed["chunk_path"])
+        self.assertIsNone(self.reader_db.get_sync_state("applied_seq"))
+
+    def test_sync_pull_and_status_handle_dataless_edeadlk_manifest(self):
+        import errno
+        from unittest.mock import patch
+
+        self._add_photo(self.writer_db, "a1", caption="mountain trail", cloud_id="CLOUD-1")
+        sync_push(self.writer_db, sync_dir=self.sync_dir)
+
+        with (
+            patch("photo_search.sync_store._enable_dataless_materialization", return_value=True),
+            patch(
+                "photo_search.sync_store._read_manifest",
+                side_effect=OSError(errno.EDEADLK, "Resource deadlock avoided"),
+            ),
+            patch("photo_search.sync_store._request_icloud_download") as req_dl,
+        ):
+            pull_res = sync_pull(self.reader_db, sync_dir=self.sync_dir, resolve_photos=False)
+            status_res = sync_status(self.reader_db, sync_dir=self.sync_dir)
+
+        self.assertEqual(pull_res["status"], "waiting_for_icloud_download")
+        self.assertEqual(pull_res["missing_or_incomplete"], ["manifest.json"])
+        self.assertIsNone(status_res["remote_manifest"])
+        self.assertEqual(req_dl.call_count, 2)
