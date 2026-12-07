@@ -10,6 +10,14 @@
 
 ![Photo Search 演示](docs/photo-search-demo.webp)
 
+## 让 AI Agent 帮你构建与安装
+
+从源码构建原生 SwiftUI 应用、配置 Python 后端与本地向量索引以及安装后台服务步骤较多——直接把下面这段话发给 **Claude Code、Codex、Cursor 或任意编程 Agent**：
+
+```text
+帮我在 Mac 上拉取、构建并配置 https://github.com/Popcornnnnnnnn/photo-search。按仓库里的 README.zh-CN.md 和 backend/README.md 执行：构建 macOS SwiftUI 应用，创建 Python 后端虚拟环境并跑通测试与 `photo-search doctor`，安装后台服务，只在需要我授予 Apple Photos 权限或在设置中选择模型服务时停下来提示我。
+```
+
 本仓库包含产品的两个组成部分：
 
 - `Sources/`、`Tests/`、`Package.swift` 和 `scripts/`：原生 SwiftUI macOS 应用。
@@ -17,6 +25,9 @@
 - `~/Library/Application Support/PhotoSearch/`：私有运行数据、预览图、模型服务配置、任务状态和日志。
 
 Apple Photos 是原始资料的唯一来源。Photo Search 只读取照片库，不修改或删除其中的项目。使用 **Open in Photos** 在照片应用中管理原片；Review 中的标记只是本地提醒。索引为每个已索引的版本保留一份预览，播放视频时从 Photos 读取，索引视频时仅使用临时副本。迁移不会自动删除旧缓存。
+
+<details>
+<summary><strong>手动构建应用与后端配置步骤（供 Agent 或手动排查参考）</strong></summary>
 
 ## 构建应用
 
@@ -43,6 +54,8 @@ scripts/install_background_services.sh
 应用的 **Settings → Models** 页面用于管理本地或云端 OpenAI-compatible 模型服务。Endpoint 和模型配置保存在私有运行目录中，API Key 保存在 macOS Keychain 中。
 
 CLI 和索引流程详情见 [backend/README.md](backend/README.md)。
+
+</details>
 
 ## 搜索和浏览
 

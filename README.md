@@ -11,6 +11,14 @@ description of the moment.
 
 ![Photo Search demo](docs/photo-search-demo.webp)
 
+## Install & build with your AI agent
+
+Building the native SwiftUI app, setting up the Python backend + local embeddings, and installing the background workers has several moving parts — send this to **Claude Code, Codex, Cursor, or any coding agent**:
+
+```text
+Clone, build, and set up https://github.com/Popcornnnnnnnn/photo-search on my Mac. Follow its README and backend/README.md: build the macOS SwiftUI app, create the Python backend venv and run tests + `photo-search doctor`, install the background services, and pause only when I need to grant Apple Photos permission or choose a model provider in Settings.
+```
+
 This is the single repository for both parts of the product:
 
 - `Sources/`, `Tests/`, `Package.swift`, and `scripts/`: native SwiftUI macOS app.
@@ -28,6 +36,9 @@ The index stores one private JPEG preview per indexed version. Video playback
 reads from Photos, and video indexing exports a temporary copy that is removed
 after processing. Search annotations and vectors remain local. Existing files
 from the old storage layout are not automatically deleted during migration.
+
+<details>
+<summary><strong>Manual build, backend setup &amp; model configuration (for agents or manual install)</strong></summary>
 
 ## Build the app
 
@@ -77,6 +88,8 @@ Visual search needs a query vector, so the app starts the encoder host itself
 model resident. **Settings → Visual Search** can offload it, and macOS memory
 pressure offloads it automatically; the next search reloads it with a progress
 bar. Text search keeps working when the model is unavailable.
+
+</details>
 
 ## Search and browsing
 
