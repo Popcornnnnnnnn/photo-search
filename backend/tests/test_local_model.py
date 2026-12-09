@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from photo_search.local_model import (
+    _is_lm_studio_running,
     ensure_local_model,
     in_time_window,
     indexing_window_decision,
@@ -210,10 +211,70 @@ class LocalModelTests(unittest.TestCase):
         with patch('photo_search.local_model.APP_HOME', self.root), \
              patch('photo_search.local_model.ensure_app_dirs'), \
              patch('photo_search.local_model.Path.is_file', return_value=True), \
+             patch('photo_search.local_model._lm_studio_api_v0_model_state', return_value='loaded'), \
              patch('photo_search.local_model.subprocess.run', side_effect=self.run_lms):
             self.assertTrue(unload_local_model(self.provider))
         self.assertEqual([c[0] for c in self.calls], ['ps', 'unload'])
         self.assertEqual(self.calls[1], ['unload', self.provider.model])
+
+    def test_unload_local_model_skips_lms_when_lm_studio_is_stopped(self):
+        with patch('photo_search.local_model.APP_HOME', self.root), \
+             patch('photo_search.local_model.ensure_app_dirs'), \
+             patch('photo_search.local_model.Path.is_file', return_value=True), \
+             patch('photo_search.local_model._lm_studio_api_v0_model_state', return_value=None), \
+             patch('photo_search.local_model._is_lm_studio_running', return_value=False), \
+             patch('photo_search.local_model.subprocess.run', side_effect=self.run_lms) as run:
+            self.assertFalse(unload_local_model(self.provider))
+        run.assert_not_called()
+
+    def test_unload_local_model_skips_lms_when_api_reports_unloaded(self):
+        with patch('photo_search.local_model.APP_HOME', self.root), \
+             patch('photo_search.local_model.ensure_app_dirs'), \
+             patch('photo_search.local_model.Path.is_file', return_value=True), \
+             patch('photo_search.local_model._lm_studio_api_v0_model_state', return_value='unloaded'), \
+             patch('photo_search.local_model.subprocess.run', side_effect=self.run_lms) as run:
+            self.assertFalse(unload_local_model(self.provider))
+        run.assert_not_called()
+
+    def test_local_model_state_skips_lms_when_lm_studio_is_stopped_and_uses_lms_when_running(self):
+        with patch('photo_search.local_model.APP_HOME', self.root), \
+             patch('photo_search.local_model._read_managed_llama_pid', return_value=None), \
+             patch('photo_search.local_model._lm_studio_api_v0_model_state', return_value=None), \
+             patch('photo_search.local_model.Path.is_file', return_value=True), \
+             patch('photo_search.local_model._is_lm_studio_running', return_value=False), \
+             patch('photo_search.local_model.subprocess.run', side_effect=self.run_lms) as run:
+            self.assertEqual(local_model_state(self.provider), 'unloaded')
+        run.assert_not_called()
+
+        self.loaded = True
+        with patch('photo_search.local_model.APP_HOME', self.root), \
+             patch('photo_search.local_model._read_managed_llama_pid', return_value=None), \
+             patch('photo_search.local_model._lm_studio_api_v0_model_state', return_value=None), \
+             patch('photo_search.local_model.Path.is_file', return_value=True), \
+             patch('photo_search.local_model._is_lm_studio_running', return_value=True), \
+             patch('photo_search.local_model.subprocess.run', side_effect=self.run_lms):
+            self.assertEqual(local_model_state(self.provider), 'loaded')
+        self.assertEqual(self.calls, [['ps', '--json']])
+
+    def test_is_lm_studio_running_verifies_pid_and_greeting(self):
+        info_path = self.root / 'http-server.json'
+        with patch('photo_search.local_model._lm_studio_server_info_path', return_value=info_path):
+            self.assertFalse(_is_lm_studio_running())
+
+            info_path.write_text(json.dumps({'host': '127.0.0.1', 'pid': 999999, 'port': 41343}), encoding='utf-8')
+            with patch('photo_search.local_model.os.kill', side_effect=ProcessLookupError), \
+                 patch('photo_search.local_model._probe_lm_studio_greeting') as probe:
+                self.assertFalse(_is_lm_studio_running())
+                probe.assert_not_called()
+
+            with patch('photo_search.local_model.os.kill', return_value=None), \
+                 patch('photo_search.local_model._probe_lm_studio_greeting', return_value=False):
+                self.assertFalse(_is_lm_studio_running())
+
+            with patch('photo_search.local_model.os.kill', return_value=None), \
+                 patch('photo_search.local_model._probe_lm_studio_greeting', return_value=True) as probe:
+                self.assertTrue(_is_lm_studio_running())
+                probe.assert_called_once_with('127.0.0.1', 41343, timeout=1.0)
 
     def test_indexing_override_run_now_and_paused_precedence(self):
         schedule = IndexingSchedule(overnight_only=True, start_hour=2, end_hour=7,

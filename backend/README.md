@@ -59,7 +59,9 @@ For a local Qwen 27B in LM Studio, choose **Settings → Models → Add Local
 Qwen 27B** in the native app. The preset uses `http://127.0.0.1:1234/v1` and
 `qwen3.8-27b-uncensored`. Install the vision model in LM Studio first, then add
 the provider and choose **Use**. The background worker starts the loopback
-server and loads that installed model automatically with a 16K context. It
+server and loads that installed model automatically with a 16K context only
+when photos or videos need annotation. Idle checks and embedding-only batches
+leave an offloaded annotation model unloaded. It
 reports the loading stage and a specific error if the model is missing; it
 never downloads models or unloads other applications' models.
 

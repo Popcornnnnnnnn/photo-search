@@ -213,14 +213,51 @@ def _local_server_offers_model(provider: ModelProvider, timeout: float = 2.0) ->
     return any(item.get("id") == provider.model for item in payload.get("data", []))
 
 
-def local_model_state(provider: ModelProvider, timeout: float = 1.0) -> str:
-    """Fast read-only state of Photo Search's local model: 'loaded', 'loading', or 'unloaded'."""
-    if not uses_lm_studio(provider):
-        return "unloaded"
-    managed_pid = _read_managed_llama_pid()
-    if managed_pid is not None and _is_llama_server_process(managed_pid):
-        return "loaded" if _local_server_offers_model(provider, timeout=timeout) else "loading"
+def _lm_studio_server_info_path() -> Path:
+    override = os.environ.get("LMS_API_SERVER_INFO_PATH", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".lmstudio" / ".internal" / "http-server.json"
 
+
+def _probe_lm_studio_greeting(host: str, port: int, timeout: float = 1.0) -> bool:
+    url = f"http://{host}:{port}/lmstudio-greeting"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("lmstudio") is True
+
+
+def _is_lm_studio_running(timeout: float = 1.0) -> bool:
+    """Return whether LM Studio / llmster is already running without invoking lms CLI."""
+    info_path = _lm_studio_server_info_path()
+    if not info_path.is_file():
+        return False
+    try:
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return False
+    if not isinstance(info, dict):
+        return False
+    pid = info.get("pid")
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+    host = str(info.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+    port = info.get("port")
+    if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536:
+        return _probe_lm_studio_greeting(host, port, timeout=timeout)
+    return False
+
+
+def _lm_studio_api_v0_model_state(provider: ModelProvider, timeout: float = 1.0) -> str | None:
+    """Query LM Studio's HTTP /api/v0/models endpoint; return None if unreachable."""
     parsed = urlsplit(provider.base_url)
     api_v0_url = f"{parsed.scheme}://{parsed.netloc}/api/v0/models"
     try:
@@ -238,10 +275,26 @@ def local_model_state(provider: ModelProvider, timeout: float = 1.0) -> str:
                     return "unloaded"
             return "unloaded"
     except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
-        pass
+        return None
+    return None
 
+
+def local_model_state(provider: ModelProvider, timeout: float = 1.0) -> str:
+    """Fast read-only state of Photo Search's local model: 'loaded', 'loading', or 'unloaded'."""
+    if not uses_lm_studio(provider):
+        return "unloaded"
+    managed_pid = _read_managed_llama_pid()
+    if managed_pid is not None and _is_llama_server_process(managed_pid):
+        return "loaded" if _local_server_offers_model(provider, timeout=timeout) else "loading"
+
+    api_state = _lm_studio_api_v0_model_state(provider, timeout=timeout)
+    if api_state is not None:
+        return api_state
+
+    # Never invoke `lms ps` when LM Studio is not running: LM Studio 0.4+ CLI
+    # auto-launches `LM Studio --run-as-service` whenever the daemon is stopped.
     binary = Path.home() / ".lmstudio/bin/lms"
-    if not binary.is_file():
+    if not binary.is_file() or not _is_lm_studio_running(timeout=timeout):
         return "unloaded"
     try:
         result = subprocess.run(
@@ -419,6 +472,11 @@ def unload_local_model(provider: ModelProvider) -> bool:
 
         binary = Path.home() / ".lmstudio/bin/lms"
         if not binary.is_file():
+            return unloaded
+        api_state = _lm_studio_api_v0_model_state(provider, timeout=1.0)
+        if api_state == "unloaded":
+            return unloaded
+        if api_state is None and not _is_lm_studio_running(timeout=1.0):
             return unloaded
         try:
             ps_result = subprocess.run(
