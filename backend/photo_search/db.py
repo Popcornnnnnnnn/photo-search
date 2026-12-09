@@ -142,9 +142,14 @@ class Database:
         self.conn.executescript(SCHEMA)
         self.conn.commit()
         self._migrate()
+        try:
+            self.conn.execute("PRAGMA mmap_size = 1073741824")
+        except sqlite3.Error:
+            pass
         self._local_write_version = 0
         self._search_docs_cache: dict[bool, tuple[tuple[int, int, int], dict[str, sqlite3.Row], list[tuple[str, str, str]]]] = {}
         self._searchable_count_cache: dict[tuple[bool, str | None], tuple[tuple[int, int, int], int]] = {}
+        self._cjk_bigram_cache: dict[bool, Any] = {}
         self._embedding_cache: Any = None
         try:
             os.chmod(self.path, 0o600)
@@ -204,6 +209,7 @@ class Database:
     def close(self) -> None:
         self._search_docs_cache.clear()
         self._searchable_count_cache.clear()
+        self._cjk_bigram_cache.clear()
         self._embedding_cache = None
         self.conn.close()
 

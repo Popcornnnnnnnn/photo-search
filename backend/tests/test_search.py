@@ -566,3 +566,27 @@ class SearchTests(unittest.TestCase):
         self.assertEqual([r["asset_id"] for r in filtered["results"]], ["good-photo"])
         self.assertEqual(unfiltered["plan"]["retrieval"], "lexical")
         self.assertIn("embedding_error", unfiltered["plan"])
+
+    def test_cjk_bigram_index_matches_full_scan_and_invalidates_on_write(self):
+        self.add_photo("cjk-cat", "白色猫咪在窗台晒太阳", asset_type="photo")
+        self.add_photo("cjk-id", "身份证正反面扫描件", asset_type="ui_screenshot")
+        self.add_photo("cjk-menu", "咖啡厅菜单与甜点价格", asset_type="photo")
+        self.add_photo("cjk-nul", "骑行\x00头盔与夜间道路", asset_type="video")
+
+        for query, asset_type in [
+            ("猫咪", None),
+            ("身份证", None),
+            ("咖啡厅菜单", None),
+            ("骑行", "video"),
+            ("骑行", "photo"),
+            ("照片", None),
+        ]:
+            indexed = search(self.db, query, hybrid=False, asset_type=asset_type)
+            with patch("photo_search.search._get_cjk_bigram_index", return_value=None):
+                baseline = search(self.db, query, hybrid=False, asset_type=asset_type)
+            self.assertEqual(indexed, baseline, f"Mismatch for {query!r} asset_type={asset_type!r}")
+
+        # Verify cache invalidation after adding a new CJK document on the same connection
+        self.add_photo("cjk-cat-2", "橘色猫咪趴在键盘上", asset_type="photo")
+        updated = search(self.db, "猫咪", hybrid=False)
+        self.assertEqual({r["asset_id"] for r in updated["results"]}, {"cjk-cat", "cjk-cat-2"})
