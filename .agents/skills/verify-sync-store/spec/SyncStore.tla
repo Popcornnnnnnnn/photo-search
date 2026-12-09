@@ -3,16 +3,20 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 (*
   Faithful protocol model of backend/photo_search/sync_store.py
-  Covering sync_push (lines 359-542), _prune_old_chunks (lines 342-356),
-  and _sync_pull_locked (lines 745-965).
+  Covering sync_push, _prune_old_chunks, and _sync_pull_locked after
+  crash-safety hardening:
+    1. sync_push tracks published_seq == manifest_seq; any mismatch forces a
+       full authoritative snapshot instead of trusting stale sync_published.
+    2. _prune_old_chunks runs only AFTER manifest.json and sync_published
+       point to the new snapshot.
+    3. _sync_pull_locked applies all chunks, tombstone sweeps, search_fts
+       rebuilds, and sync_state["applied_seq"] in one atomic SQLite transaction.
 
   Scope / bounds:
     - One logical photo asset taking values in {"none", "v1"} (absent vs present).
     - Sequence numbers 1..MaxSeq (MaxSeq = 3), CompactDeltaLimit = 1
       (so seq 1 = snapshot, seq 2 = delta, seq 3 = compaction snapshot).
     - Single writer Mac and single reader Mac sharing one iCloud Drive folder.
-    - Each atomic step corresponds directly to a real indivisible file or SQLite
-      transaction boundary in sync_store.py.
 *)
 
 CONSTANTS
@@ -22,17 +26,19 @@ CONSTANTS
 Values == {"none", "v1"}
 FileStates == {"absent", "present", "dataless"}
 ChunkKinds == {"none", "snapshot", "delta"}
-WriterPCs == {"idle", "chunk_written", "pruned", "manifest_written"}
-ReaderPCs == {"idle", "verified", "batch_committed", "chunks_applied"}
+WriterPCs == {"idle", "chunk_written", "manifest_written", "db_committed"}
+ReaderPCs == {"idle", "verified"}
 
 VARIABLES
-    \* Writer SQLite state (sync_store.py:385-389, 494-528)
+    \* Writer SQLite state (sync_push)
     writerLib,              \* Current asset bundle value in writer DB
     writerPublished,        \* Last content_hash recorded in sync_published
+    writerPublishedSeq,     \* sync_state["published_seq"] committed with sync_published
     writerPc,               \* Step boundary inside sync_push
     writerPendingSeq,       \* next_seq chosen for in-flight push (0 if idle)
     writerPendingKind,      \* "snapshot" or "delta" for in-flight push
     writerPendingVal,       \* Asset value written into in-flight chunk
+    writerPrevSnapSeq,      \* Previous snapshot seq preserved across compaction prune
     writerReportedUpToDate, \* TRUE immediately after sync_push returns "up_to_date"
 
     \* iCloud Drive sync folder state (PhotoSearchSync/)
@@ -43,19 +49,19 @@ VARIABLES
     chunkVal,               \* [1..MaxSeq -> Values] (value published at seq)
     chunkKind,              \* [1..MaxSeq -> ChunkKinds]
 
-    \* Reader SQLite state (_sync_pull_locked, sync_store.py:745-965)
+    \* Reader SQLite state (_sync_pull_locked)
     readerAppliedSeq,       \* sync_state["applied_seq"]
     readerLib,              \* Visible asset value in reader SQLite `assets` table
     readerFtsSynced,        \* TRUE iff reader `search_fts` + tombstone sweep match `assets`
     readerPc,               \* Step boundary inside _sync_pull_locked
-    readerPlan,             \* Remaining chunk seqs to apply in current pull
-    readerVerifiedSeqs,     \* Set of chunk seqs verified present + SHA-256 matched at lines 822-844
+    readerPlan,             \* Planned chunk seqs captured at verify step
+    readerVerifiedSeqs,     \* Set of chunk seqs verified present + SHA-256 matched
     readerTargetSeq,        \* latest_seq captured from manifest.json at start of pull
     readerAppliedUnverified \* Ghost flag: TRUE if reader ever mutated SQLite from an unverified chunk
 
 vars == <<
-    writerLib, writerPublished, writerPc, writerPendingSeq,
-    writerPendingKind, writerPendingVal, writerReportedUpToDate,
+    writerLib, writerPublished, writerPublishedSeq, writerPc, writerPendingSeq,
+    writerPendingKind, writerPendingVal, writerPrevSnapSeq, writerReportedUpToDate,
     manifestSeq, manifestSnapSeq, manifestDeltas,
     cloudFiles, chunkVal, chunkKind,
     readerAppliedSeq, readerLib, readerFtsSynced, readerPc,
@@ -68,7 +74,7 @@ ManifestEffectiveVal ==
 AppliedEffectiveVal ==
     IF readerAppliedSeq = 0 THEN "none" ELSE chunkVal[readerAppliedSeq]
 
-\* Helper: compute the chunk plan chosen by _sync_pull_locked (lines 784-802)
+\* Helper: compute the chunk plan chosen by _sync_pull_locked
 RECURSIVE FilterGreater(_, _)
 FilterGreater(s, threshold) ==
     IF Len(s) = 0 THEN << >>
@@ -92,7 +98,6 @@ ReaderChunkPlan ==
 AllPlanChunksPresent(plan) ==
     \A i \in 1..Len(plan) : cloudFiles[plan[i]] = "present"
 
-\* Only manifest-referenced or in-flight-reader chunks matter for iCloud eviction/download
 ActiveSeqs ==
     (IF manifestSnapSeq > 0 THEN {manifestSnapSeq} ELSE {})
     \cup { manifestDeltas[i] : i \in 1..Len(manifestDeltas) }
@@ -101,10 +106,12 @@ ActiveSeqs ==
 Init ==
     /\ writerLib = "v1"
     /\ writerPublished = "none"
+    /\ writerPublishedSeq = 0
     /\ writerPc = "idle"
     /\ writerPendingSeq = 0
     /\ writerPendingKind = "none"
     /\ writerPendingVal = "none"
+    /\ writerPrevSnapSeq = 0
     /\ writerReportedUpToDate = FALSE
     /\ manifestSeq = 0
     /\ manifestSnapSeq = 0
@@ -125,42 +132,44 @@ Init ==
 \* Writer actions (backend/photo_search/sync_store.py: sync_push)
 \* ---------------------------------------------------------------------------
 
-\* Library changes on the writer Mac while no push is active
 WriterEdit ==
     /\ writerPc = "idle"
     /\ \E v \in Values \ {writerLib} :
         /\ writerLib' = v
         /\ writerReportedUpToDate' = FALSE
     /\ UNCHANGED <<
-        writerPublished, writerPc, writerPendingSeq, writerPendingKind, writerPendingVal,
+        writerPublished, writerPublishedSeq, writerPc, writerPendingSeq,
+        writerPendingKind, writerPendingVal, writerPrevSnapSeq,
         manifestSeq, manifestSnapSeq, manifestDeltas,
         cloudFiles, chunkVal, chunkKind,
         readerAppliedSeq, readerLib, readerFtsSynced, readerPc,
         readerPlan, readerVerifiedSeqs, readerTargetSeq, readerAppliedUnverified
        >>
 
-\* sync_push lines 394-408: returns "up_to_date" when no snapshot needed and bundles == sync_published
+\* sync_push early return "up_to_date": requires published_seq == manifest_seq
 WriterPushUpToDate ==
     /\ writerPc = "idle"
     /\ manifestSeq > 0
+    /\ writerPublishedSeq = manifestSeq
     /\ Len(manifestDeltas) < CompactDeltaLimit
     /\ writerLib = writerPublished
     /\ writerReportedUpToDate = FALSE
     /\ writerReportedUpToDate' = TRUE
     /\ UNCHANGED <<
-        writerLib, writerPublished, writerPc, writerPendingSeq,
-        writerPendingKind, writerPendingVal,
+        writerLib, writerPublished, writerPublishedSeq, writerPc, writerPendingSeq,
+        writerPendingKind, writerPendingVal, writerPrevSnapSeq,
         manifestSeq, manifestSnapSeq, manifestDeltas,
         cloudFiles, chunkVal, chunkKind,
         readerAppliedSeq, readerLib, readerFtsSynced, readerPc,
         readerPlan, readerVerifiedSeqs, readerTargetSeq, readerAppliedUnverified
        >>
 
-\* sync_push lines 411-478: atomically writes snapshot or delta chunk file (.jsonl.gz)
+\* sync_push: atomically write snapshot or delta chunk (.jsonl.gz)
 WriterWriteChunk ==
     /\ writerPc = "idle"
     /\ manifestSeq < MaxSeq
-    /\ LET needSnap == (manifestSeq = 0) \/ (Len(manifestDeltas) >= CompactDeltaLimit)
+    /\ LET publishedOutOfSync == (manifestSeq > 0) /\ (writerPublishedSeq # manifestSeq)
+           needSnap == (manifestSeq = 0) \/ publishedOutOfSync \/ (Len(manifestDeltas) >= CompactDeltaLimit)
            hasDiff  == (writerLib # writerPublished)
            nextSeq  == manifestSeq + 1
        IN /\ (needSnap \/ hasDiff)
@@ -168,41 +177,21 @@ WriterWriteChunk ==
           /\ writerPendingSeq' = nextSeq
           /\ writerPendingKind' = IF needSnap THEN "snapshot" ELSE "delta"
           /\ writerPendingVal' = writerLib
+          /\ writerPrevSnapSeq' = IF needSnap THEN manifestSnapSeq ELSE 0
           /\ writerReportedUpToDate' = FALSE
           /\ cloudFiles' = [cloudFiles EXCEPT ![nextSeq] = "present"]
           /\ chunkVal' = [chunkVal EXCEPT ![nextSeq] = writerLib]
           /\ chunkKind' = [chunkKind EXCEPT ![nextSeq] = IF needSnap THEN "snapshot" ELSE "delta"]
     /\ UNCHANGED <<
-        writerLib, writerPublished,
+        writerLib, writerPublished, writerPublishedSeq,
         manifestSeq, manifestSnapSeq, manifestDeltas,
         readerAppliedSeq, readerLib, readerFtsSynced, readerPc,
         readerPlan, readerVerifiedSeqs, readerTargetSeq, readerAppliedUnverified
        >>
 
-\* sync_push line 441 -> _prune_old_chunks (lines 342-356):
-\* Runs BEFORE manifest.json is rewritten; keeps current + new snapshot, unlinks ALL deltas.
-WriterPruneOldChunks ==
-    /\ writerPc = "chunk_written"
-    /\ writerPendingKind = "snapshot"
-    /\ writerPc' = "pruned"
-    /\ cloudFiles' = [s \in 1..MaxSeq |->
-            IF chunkKind[s] = "delta" THEN "absent"
-            ELSE IF chunkKind[s] = "snapshot" /\ s # writerPendingSeq /\ s # manifestSnapSeq
-                 THEN "absent"
-            ELSE cloudFiles[s]]
-    /\ UNCHANGED <<
-        writerLib, writerPublished, writerPendingSeq, writerPendingKind, writerPendingVal,
-        writerReportedUpToDate,
-        manifestSeq, manifestSnapSeq, manifestDeltas,
-        chunkVal, chunkKind,
-        readerAppliedSeq, readerLib, readerFtsSynced, readerPc,
-        readerPlan, readerVerifiedSeqs, readerTargetSeq, readerAppliedUnverified
-       >>
-
-\* sync_push lines 489-492: _atomic_write_text(manifest.json)
+\* sync_push: atomically replace manifest.json BEFORE pruning any old chunks
 WriterWriteManifest ==
-    /\ \/ (writerPc = "pruned" /\ writerPendingKind = "snapshot")
-       \/ (writerPc = "chunk_written" /\ writerPendingKind = "delta")
+    /\ writerPc = "chunk_written"
     /\ writerPc' = "manifest_written"
     /\ manifestSeq' = writerPendingSeq
     /\ manifestSnapSeq' = IF writerPendingKind = "snapshot" THEN writerPendingSeq ELSE manifestSnapSeq
@@ -210,21 +199,27 @@ WriterWriteManifest ==
                          THEN << >>
                          ELSE Append(manifestDeltas, writerPendingSeq)
     /\ UNCHANGED <<
-        writerLib, writerPublished, writerPendingSeq, writerPendingKind, writerPendingVal,
-        writerReportedUpToDate,
+        writerLib, writerPublished, writerPublishedSeq, writerPendingSeq,
+        writerPendingKind, writerPendingVal, writerPrevSnapSeq, writerReportedUpToDate,
         cloudFiles, chunkVal, chunkKind,
         readerAppliedSeq, readerLib, readerFtsSynced, readerPc,
         readerPlan, readerVerifiedSeqs, readerTargetSeq, readerAppliedUnverified
        >>
 
-\* sync_push lines 494-528: SQLite transaction updating sync_published & sync_state
+\* sync_push: single SQLite transaction updating sync_published + sync_state["published_seq"]
 WriterCommitPublished ==
     /\ writerPc = "manifest_written"
     /\ writerPublished' = writerPendingVal
-    /\ writerPc' = "idle"
-    /\ writerPendingSeq' = 0
-    /\ writerPendingKind' = "none"
-    /\ writerPendingVal' = "none"
+    /\ writerPublishedSeq' = writerPendingSeq
+    /\ IF writerPendingKind = "snapshot" THEN
+         /\ writerPc' = "db_committed"
+         /\ UNCHANGED << writerPendingSeq, writerPendingKind, writerPendingVal, writerPrevSnapSeq >>
+       ELSE
+         /\ writerPc' = "idle"
+         /\ writerPendingSeq' = 0
+         /\ writerPendingKind' = "none"
+         /\ writerPendingVal' = "none"
+         /\ writerPrevSnapSeq' = 0
     /\ UNCHANGED <<
         writerLib, writerReportedUpToDate,
         manifestSeq, manifestSnapSeq, manifestDeltas,
@@ -233,15 +228,38 @@ WriterCommitPublished ==
         readerPlan, readerVerifiedSeqs, readerTargetSeq, readerAppliedUnverified
        >>
 
-\* Process crash / kill between sync_push steps (leaves on-disk files/manifest as written)
-WriterCrash ==
-    /\ writerPc \in {"chunk_written", "pruned", "manifest_written"}
+\* sync_push -> _prune_old_chunks: runs AFTER manifest.json and sync_published point to new snapshot
+WriterPruneOldChunks ==
+    /\ writerPc = "db_committed"
+    /\ writerPendingKind = "snapshot"
     /\ writerPc' = "idle"
     /\ writerPendingSeq' = 0
     /\ writerPendingKind' = "none"
     /\ writerPendingVal' = "none"
+    /\ writerPrevSnapSeq' = 0
+    /\ cloudFiles' = [s \in 1..MaxSeq |->
+            IF chunkKind[s] = "delta" THEN "absent"
+            ELSE IF chunkKind[s] = "snapshot" /\ s # writerPendingSeq /\ s # writerPrevSnapSeq
+                 THEN "absent"
+            ELSE cloudFiles[s]]
     /\ UNCHANGED <<
-        writerLib, writerPublished, writerReportedUpToDate,
+        writerLib, writerPublished, writerPublishedSeq, writerReportedUpToDate,
+        manifestSeq, manifestSnapSeq, manifestDeltas,
+        chunkVal, chunkKind,
+        readerAppliedSeq, readerLib, readerFtsSynced, readerPc,
+        readerPlan, readerVerifiedSeqs, readerTargetSeq, readerAppliedUnverified
+       >>
+
+\* Process crash / kill between sync_push steps
+WriterCrash ==
+    /\ writerPc \in {"chunk_written", "manifest_written", "db_committed"}
+    /\ writerPc' = "idle"
+    /\ writerPendingSeq' = 0
+    /\ writerPendingKind' = "none"
+    /\ writerPendingVal' = "none"
+    /\ writerPrevSnapSeq' = 0
+    /\ UNCHANGED <<
+        writerLib, writerPublished, writerPublishedSeq, writerReportedUpToDate,
         manifestSeq, manifestSnapSeq, manifestDeltas,
         cloudFiles, chunkVal, chunkKind,
         readerAppliedSeq, readerLib, readerFtsSynced, readerPc,
@@ -257,8 +275,8 @@ ICloudEvict ==
         /\ cloudFiles[s] = "present"
         /\ cloudFiles' = [cloudFiles EXCEPT ![s] = "dataless"]
     /\ UNCHANGED <<
-        writerLib, writerPublished, writerPc, writerPendingSeq,
-        writerPendingKind, writerPendingVal, writerReportedUpToDate,
+        writerLib, writerPublished, writerPublishedSeq, writerPc, writerPendingSeq,
+        writerPendingKind, writerPendingVal, writerPrevSnapSeq, writerReportedUpToDate,
         manifestSeq, manifestSnapSeq, manifestDeltas,
         chunkVal, chunkKind,
         readerAppliedSeq, readerLib, readerFtsSynced, readerPc,
@@ -270,8 +288,8 @@ ICloudMaterialize ==
         /\ cloudFiles[s] = "dataless"
         /\ cloudFiles' = [cloudFiles EXCEPT ![s] = "present"]
     /\ UNCHANGED <<
-        writerLib, writerPublished, writerPc, writerPendingSeq,
-        writerPendingKind, writerPendingVal, writerReportedUpToDate,
+        writerLib, writerPublished, writerPublishedSeq, writerPc, writerPendingSeq,
+        writerPendingKind, writerPendingVal, writerPrevSnapSeq, writerReportedUpToDate,
         manifestSeq, manifestSnapSeq, manifestDeltas,
         chunkVal, chunkKind,
         readerAppliedSeq, readerLib, readerFtsSynced, readerPc,
@@ -282,7 +300,7 @@ ICloudMaterialize ==
 \* Reader actions (backend/photo_search/sync_store.py: _sync_pull_locked)
 \* ---------------------------------------------------------------------------
 
-\* _sync_pull_locked lines 754-844: reads manifest and verifies all planned chunks are present
+\* _sync_pull_locked: read manifest and verify every planned chunk is present + SHA-256 verified
 ReaderVerifyAndStart ==
     /\ readerPc = "idle"
     /\ manifestSeq > 0
@@ -295,78 +313,50 @@ ReaderVerifyAndStart ==
           /\ readerVerifiedSeqs' = { plan[i] : i \in 1..Len(plan) }
           /\ readerTargetSeq' = manifestSeq
     /\ UNCHANGED <<
-        writerLib, writerPublished, writerPc, writerPendingSeq,
-        writerPendingKind, writerPendingVal, writerReportedUpToDate,
+        writerLib, writerPublished, writerPublishedSeq, writerPc, writerPendingSeq,
+        writerPendingKind, writerPendingVal, writerPrevSnapSeq, writerReportedUpToDate,
         manifestSeq, manifestSnapSeq, manifestDeltas,
         cloudFiles, chunkVal, chunkKind,
         readerAppliedSeq, readerLib, readerFtsSynced, readerAppliedUnverified
        >>
 
-\* _sync_pull_locked lines 856-892: flush_batch commits asset rows in its own SQLite transaction.
-\* For a snapshot chunk, search_fts & tombstone sweep are NOT updated until line 894.
-ReaderFlushBatch ==
+\* _sync_pull_locked: single atomic SQLite transaction applying all planned chunks,
+\* tombstone sweep, search_fts rebuild, and sync_state["applied_seq"] together.
+ReaderApplyAndCommitAtomic ==
     /\ readerPc = "verified"
     /\ Len(readerPlan) > 0
-    /\ LET s == Head(readerPlan)
-       IN /\ cloudFiles[s] = "present"
-          /\ readerLib' = chunkVal[s]
-          /\ readerFtsSynced' = IF chunkKind[s] = "snapshot" THEN FALSE ELSE TRUE
-          /\ readerPc' = "batch_committed"
-          /\ readerAppliedUnverified' = (readerAppliedUnverified \/ ~(s \in readerVerifiedSeqs))
-    /\ UNCHANGED <<
-        writerLib, writerPublished, writerPc, writerPendingSeq,
-        writerPendingKind, writerPendingVal, writerReportedUpToDate,
-        manifestSeq, manifestSnapSeq, manifestDeltas,
-        cloudFiles, chunkVal, chunkKind,
-        readerAppliedSeq, readerPlan, readerVerifiedSeqs, readerTargetSeq
-       >>
-
-\* _sync_pull_locked lines 894-933: separate SQLite transaction for snapshot tombstones + search_fts
-ReaderFinishChunk ==
-    /\ readerPc = "batch_committed"
-    /\ Len(readerPlan) > 0
+    /\ AllPlanChunksPresent(readerPlan)
+    /\ readerLib' = chunkVal[readerTargetSeq]
     /\ readerFtsSynced' = TRUE
-    /\ readerPlan' = Tail(readerPlan)
-    /\ readerPc' = IF Len(Tail(readerPlan)) > 0 THEN "verified" ELSE "chunks_applied"
-    /\ UNCHANGED <<
-        writerLib, writerPublished, writerPc, writerPendingSeq,
-        writerPendingKind, writerPendingVal, writerReportedUpToDate,
-        manifestSeq, manifestSnapSeq, manifestDeltas,
-        cloudFiles, chunkVal, chunkKind,
-        readerAppliedSeq, readerLib, readerVerifiedSeqs, readerTargetSeq, readerAppliedUnverified
-       >>
-
-\* _sync_pull_locked lines 940-955: final SQLite transaction updating sync_state["applied_seq"]
-ReaderCommitAppliedSeq ==
-    /\ readerPc = "chunks_applied"
     /\ readerAppliedSeq' = readerTargetSeq
-    /\ readerPc' = "idle"
-    /\ readerVerifiedSeqs' = {}
-    /\ readerTargetSeq' = 0
-    /\ UNCHANGED <<
-        writerLib, writerPublished, writerPc, writerPendingSeq,
-        writerPendingKind, writerPendingVal, writerReportedUpToDate,
-        manifestSeq, manifestSnapSeq, manifestDeltas,
-        cloudFiles, chunkVal, chunkKind,
-        readerLib, readerFtsSynced, readerPlan, readerAppliedUnverified
-       >>
-
-\* Reader process crash or mid-pull read failure (e.g. chunk pruned/evicted before gzip.open)
-ReaderCrash ==
-    /\ readerPc \in {"verified", "batch_committed", "chunks_applied"}
+    /\ readerAppliedUnverified' =
+        (readerAppliedUnverified \/ (\E i \in 1..Len(readerPlan) : ~(readerPlan[i] \in readerVerifiedSeqs)))
     /\ readerPc' = "idle"
     /\ readerPlan' = << >>
     /\ readerVerifiedSeqs' = {}
     /\ readerTargetSeq' = 0
     /\ UNCHANGED <<
-        writerLib, writerPublished, writerPc, writerPendingSeq,
-        writerPendingKind, writerPendingVal, writerReportedUpToDate,
+        writerLib, writerPublished, writerPublishedSeq, writerPc, writerPendingSeq,
+        writerPendingKind, writerPendingVal, writerPrevSnapSeq, writerReportedUpToDate,
+        manifestSeq, manifestSnapSeq, manifestDeltas,
+        cloudFiles, chunkVal, chunkKind
+       >>
+
+\* Reader abort / crash / EDEADLK rollback before the single SQLite transaction commits
+ReaderCrash ==
+    /\ readerPc = "verified"
+    /\ readerPc' = "idle"
+    /\ readerPlan' = << >>
+    /\ readerVerifiedSeqs' = {}
+    /\ readerTargetSeq' = 0
+    /\ UNCHANGED <<
+        writerLib, writerPublished, writerPublishedSeq, writerPc, writerPendingSeq,
+        writerPendingKind, writerPendingVal, writerPrevSnapSeq, writerReportedUpToDate,
         manifestSeq, manifestSnapSeq, manifestDeltas,
         cloudFiles, chunkVal, chunkKind,
         readerAppliedSeq, readerLib, readerFtsSynced, readerAppliedUnverified
        >>
 
-\* Terminal stutter step once bounded MaxSeq is reached and synced
 Done ==
     /\ manifestSeq = MaxSeq
     /\ writerPc = "idle"
@@ -378,28 +368,27 @@ Next ==
     \/ WriterEdit
     \/ WriterPushUpToDate
     \/ WriterWriteChunk
-    \/ WriterPruneOldChunks
     \/ WriterWriteManifest
     \/ WriterCommitPublished
+    \/ WriterPruneOldChunks
     \/ WriterCrash
     \/ ICloudEvict
     \/ ICloudMaterialize
     \/ ReaderVerifyAndStart
-    \/ ReaderFlushBatch
-    \/ ReaderFinishChunk
-    \/ ReaderCommitAppliedSeq
+    \/ ReaderApplyAndCommitAtomic
     \/ ReaderCrash
     \/ Done
 
 Spec == Init /\ [][Next]_vars
 
 \* ---------------------------------------------------------------------------
-\* Invariants (promises of sync_store.py)
+\* Invariants (promises of sync_store.py — unchanged from baseline)
 \* ---------------------------------------------------------------------------
 
 TypeOK ==
     /\ writerLib \in Values
     /\ writerPublished \in Values
+    /\ writerPublishedSeq \in 0..MaxSeq
     /\ writerPc \in WriterPCs
     /\ manifestSeq \in 0..MaxSeq
     /\ readerAppliedSeq \in 0..MaxSeq
@@ -408,30 +397,21 @@ TypeOK ==
     /\ readerPc \in ReaderPCs
     /\ readerAppliedUnverified \in BOOLEAN
 
-\* P1: Verification gate holds — reader never mutates SQLite from an unverified/missing chunk.
 NoUnverifiedChunkApplied ==
     ~readerAppliedUnverified
 
-\* P2: When reader cleanly completes a pull up to manifestSeq, readerLib matches manifest.
 SyncedReaderMatchesManifest ==
     (readerPc = "idle" /\ manifestSeq > 0 /\ readerAppliedSeq = manifestSeq)
         => (readerLib = ManifestEffectiveVal /\ readerFtsSynced)
 
-\* P3: Every snapshot and delta referenced by manifest.json must still exist in the sync folder.
-\*     (Guards _prune_old_chunks ordering vs manifest.json write at lines 441-492.)
 ManifestReferencesExist ==
     manifestSeq > 0 =>
         /\ cloudFiles[manifestSnapSeq] # "absent"
         /\ \A i \in 1..Len(manifestDeltas) : cloudFiles[manifestDeltas[i]] # "absent"
 
-\* P4: Writer must never report "up_to_date" when its DB diverges from the published manifest.
-\*     (Guards crash window between manifest.json write at line 489 and sync_published commit at line 494.)
 NoSilentDivergence ==
     writerReportedUpToDate => (writerLib = ManifestEffectiveVal)
 
-\* P5: Reader SQLite must never expose a torn state to concurrent Photo Search readers:
-\*     search_fts must stay in sync with assets, and visible assets must match applied_seq.
-\*     (Guards multi-transaction apply across lines 860, 894, and 940.)
 ReaderAtomicSQLiteView ==
     /\ readerFtsSynced
     /\ readerLib = AppliedEffectiveVal

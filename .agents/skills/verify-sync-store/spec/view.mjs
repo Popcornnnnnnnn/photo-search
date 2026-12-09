@@ -8,17 +8,13 @@ export const state = (v) => ({
         : `Idle (lib=${v.writerLib})`
       : v.writerPc === "chunk_written"
         ? `Wrote ${v.writerPendingKind} seq ${v.writerPendingSeq}`
-        : v.writerPc === "pruned"
-          ? `Pruned deltas before manifest seq ${v.writerPendingSeq}`
-          : `Wrote manifest seq ${v.writerPendingSeq} (DB uncommitted)`,
+        : v.writerPc === "manifest_written"
+          ? `Wrote manifest seq ${v.writerPendingSeq} (DB uncommitted)`
+          : `Committed DB seq ${v.writerPendingSeq} (ready to prune)`,
   Reader:
     v.readerPc === "idle"
-      ? `Idle (applied=seq ${v.readerAppliedSeq}, lib=${v.readerLib}${v.readerFtsSynced ? "" : ", FTS stale"})`
-      : v.readerPc === "verified"
-        ? `Verified chunks -> seq ${v.readerTargetSeq}`
-        : v.readerPc === "batch_committed"
-          ? `Committed batch (FTS ${v.readerFtsSynced ? "ok" : "stale"})`
-          : `Chunks applied, seq uncommitted`,
+      ? `Idle (applied=seq ${v.readerAppliedSeq}, lib=${v.readerLib})`
+      : `Verified chunks -> seq ${v.readerTargetSeq}`,
 });
 
 export const step = (action, from, to) => {
@@ -31,12 +27,12 @@ export const step = (action, from, to) => {
     }
     case "WriterWriteChunk":
       return `sync_push writes ${to.writerPendingKind} seq ${to.writerPendingSeq} (${to.writerPendingVal})`;
-    case "WriterPruneOldChunks":
-      return `sync_push prunes all deltas before manifest seq ${to.writerPendingSeq}`;
     case "WriterWriteManifest":
       return `sync_push atomically writes manifest.json (seq ${to.manifestSeq})`;
     case "WriterCommitPublished":
-      return `sync_push commits sync_published (${to.writerPublished})`;
+      return `sync_push commits sync_published + published_seq=${to.writerPublishedSeq}`;
+    case "WriterPruneOldChunks":
+      return `sync_push prunes compacted deltas after manifest + DB commit`;
     case "WriterCrash":
       return `writer process crashes mid-push`;
     case "ICloudEvict":
@@ -45,14 +41,10 @@ export const step = (action, from, to) => {
       return `iCloud downloads a dataless chunk`;
     case "ReaderVerifyAndStart":
       return `sync_pull verifies all chunks for seq ${to.readerTargetSeq}`;
-    case "ReaderFlushBatch":
-      return `sync_pull commits asset batch (${to.readerLib})`;
-    case "ReaderFinishChunk":
-      return `sync_pull rebuilds FTS and finishes chunk`;
-    case "ReaderCommitAppliedSeq":
-      return `sync_pull commits applied_seq=seq ${to.readerAppliedSeq}`;
+    case "ReaderApplyAndCommitAtomic":
+      return `sync_pull atomically commits chunks + FTS + applied_seq=${to.readerAppliedSeq}`;
     case "ReaderCrash":
-      return `reader crashes or fails mid-pull`;
+      return `reader rolls back or aborts mid-pull`;
     case "Done":
       return null;
     default:
