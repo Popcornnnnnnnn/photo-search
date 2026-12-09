@@ -11,7 +11,12 @@ Read [PROJECT.md](PROJECT.md) for the overall product layout, verification comma
 ## Multi-Mac Sync (Primary Writer Mac + Reader Mac)
 
 - Deliver verified Photo Search changes (Swift app, backend, or Raycast extension) through the `Popcornnnnnnnn/photo-search` Git repository (`main`) so all Macs stay on the same commit.
-- Whenever you update Photo Search on the primary writer Mac, also update any companion reader Mac (see your local `DEVICES.md` / linked environments for its checkout path):
+- **Standard macOS app release & update flow (Sparkle):**
+  1. On the primary writer Mac, cut a signed, notarized Sparkle release with `./scripts/release.sh --version <X.Y.Z> [--build N] [--prerelease]` (using the configured Developer ID certificate and either the `notarytool` keychain profile or `PHOTO_SEARCH_NOTARY_KEY` / `PHOTO_SEARCH_NOTARY_KEY_ID` / `PHOTO_SEARCH_NOTARY_ISSUER`).
+  2. Commit and push the regenerated `appcast.xml` to `origin/main` so `SUFeedURL` serves the new build immediately.
+  3. Install the stapled `dist/Photo Search.app` into `/Applications/Photo Search.app` on the primary writer Mac.
+  4. On any companion reader Mac (e.g., Ember), update the app in-app via Sparkle (**Photo Search → Check for Updates…**); do **not** rebuild or run `codesign` over SSH on the reader Mac.
+- **Backend / Raycast sync on companion reader Mac** (see your local `DEVICES.md` / linked environments for its checkout path):
   1. Fast-forward/pull the latest `main` commit (preserving any unrelated local changes).
-  2. Rebuild and reinstall `/Applications/Photo Search.app` (using the local signing identity available on that Mac) and run `./scripts/refresh_raycast.sh`.
+  2. Run `./scripts/refresh_raycast.sh` when `raycast/` changed.
   3. Preserve the reader Mac's `sync_role = reader` configuration and `com.popcornnn.photo-search.reader-sync` LaunchAgent; never install writer LaunchAgents (`worker` / `network`) or LM Studio configs on a reader Mac.
