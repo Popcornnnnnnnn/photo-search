@@ -102,10 +102,113 @@ enum PhotoWorkerStatus {
     /// seconds and a `+00:00` offset. `ISO8601DateFormatter`'s default options
     /// reject the fraction, so try with it and fall back without.
     static func parseTimestamp(_ value: String) -> Date? {
+        if let fast = parseRFC3339Fast(value) {
+            return fast
+        }
         let withFraction = ISO8601DateFormatter()
         withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = withFraction.date(from: value) { return date }
         return ISO8601DateFormatter().date(from: value)
+    }
+
+    /// Zero-allocation parser for standard RFC3339/ISO8601 timestamps
+    /// (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`), avoiding repeated
+    /// `ISO8601DateFormatter` allocations on every search result or filter scan.
+    private static func parseRFC3339Fast(_ value: String) -> Date? {
+        guard let utf8 = value.utf8.withContiguousStorageIfAvailable({ buf -> Date? in
+            parseRFC3339Bytes(buf)
+        }) else {
+            let bytes = Array(value.utf8)
+            return bytes.withUnsafeBufferPointer { parseRFC3339Bytes($0) }
+        }
+        return utf8
+    }
+
+    private static func parseRFC3339Bytes(_ buf: UnsafeBufferPointer<UInt8>) -> Date? {
+        let n = buf.count
+        guard n >= 20, let base = buf.baseAddress else { return nil }
+        guard base[4] == 0x2D, base[7] == 0x2D,
+              base[10] == 0x54,
+              base[13] == 0x3A, base[16] == 0x3A else { return nil }
+
+        @inline(__always)
+        func digit(_ index: Int) -> Int? {
+            let c = base[index]
+            return (c >= 0x30 && c <= 0x39) ? Int(c - 0x30) : nil
+        }
+
+        guard let y0 = digit(0), let y1 = digit(1), let y2 = digit(2), let y3 = digit(3),
+              let m0 = digit(5), let m1 = digit(6),
+              let d0 = digit(8), let d1 = digit(9),
+              let h0 = digit(11), let h1 = digit(12),
+              let min0 = digit(14), let min1 = digit(15),
+              let s0 = digit(17), let s1 = digit(18) else { return nil }
+
+        let year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+        let month = m0 * 10 + m1
+        let day = d0 * 10 + d1
+        let hour = h0 * 10 + h1
+        let minute = min0 * 10 + min1
+        let second = s0 * 10 + s1
+        guard (1...12).contains(month),
+              (1...daysInGregorianMonth(year: year, month: month)).contains(day),
+              (0...23).contains(hour), (0...59).contains(minute), (0...59).contains(second) else {
+            return nil
+        }
+
+        var idx = 19
+        var fractionalSeconds = 0.0
+        if idx < n && base[idx] == 0x2E {
+            idx += 1
+            var scale = 0.1
+            var digits = 0
+            while idx < n, let dig = digit(idx) {
+                fractionalSeconds += Double(dig) * scale
+                scale *= 0.1
+                idx += 1
+                digits += 1
+            }
+            guard digits > 0 else { return nil }
+        }
+
+        let tzOffsetSeconds: Int
+        if idx == n - 1 && base[idx] == 0x5A {
+            tzOffsetSeconds = 0
+        } else if idx + 6 == n,
+                  (base[idx] == 0x2B || base[idx] == 0x2D),
+                  base[idx + 3] == 0x3A,
+                  let th0 = digit(idx + 1), let th1 = digit(idx + 2),
+                  let tm0 = digit(idx + 4), let tm1 = digit(idx + 5) {
+            let tzHours = th0 * 10 + th1
+            let tzMinutes = tm0 * 10 + tm1
+            guard tzHours <= 23, tzMinutes <= 59 else { return nil }
+            let sign = base[idx] == 0x2B ? 1 : -1
+            tzOffsetSeconds = sign * (tzHours * 3600 + tzMinutes * 60)
+        } else {
+            return nil
+        }
+
+        // Exact Gregorian days since 1970-01-01 (Hinnant civil calendar formula).
+        let adjustedYear = year - (month <= 2 ? 1 : 0)
+        let era = (adjustedYear >= 0 ? adjustedYear : adjustedYear - 399) / 400
+        let yearOfEra = adjustedYear - era * 400
+        let dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        let days = era * 146_097 + dayOfEra - 719_468
+        let epochSeconds = Double(days * 86_400 + hour * 3600 + minute * 60 + second - tzOffsetSeconds) + fractionalSeconds
+        return Date(timeIntervalSince1970: epochSeconds)
+    }
+
+    @inline(__always)
+    private static func daysInGregorianMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2:
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            return leap ? 29 : 28
+        default: return 0
+        }
     }
 
     static var path: String {

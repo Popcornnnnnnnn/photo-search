@@ -48,6 +48,9 @@ final class PhotoEncoderStore {
     @ObservationIgnored private var inFlight: Task<Bool, Never>?
     @ObservationIgnored private var inFlightID: UUID?
     @ObservationIgnored private var loadGeneration = 0
+    @ObservationIgnored private var vectorCache: [String: [Float]] = [:]
+    @ObservationIgnored private var vectorCacheOrder: [String] = []
+    private static let maxCachedVectors = 128
 
     init(
         client: PhotoEncoderClient = PhotoEncoderClient(),
@@ -184,6 +187,7 @@ final class PhotoEncoderStore {
         idleTask?.cancel()
         idleTask = nil
         if let inFlight { _ = await inFlight.value }
+        clearVectorCache()
         guard client.isAvailable else { return }
         do {
             let response = try await client.send(.offload) { _, _ in }
@@ -201,6 +205,10 @@ final class PhotoEncoderStore {
     func embed(_ text: String) async -> [Float]? {
         idleTask?.cancel()
         idleTask = nil
+        if isReady, let cached = cachedVector(for: text) {
+            scheduleIdleOffloadIfReady()
+            return cached
+        }
         activeEmbeds += 1
         defer {
             activeEmbeds -= 1
@@ -211,9 +219,13 @@ final class PhotoEncoderStore {
         do {
             let response = try await client.send(.embed(text)) { _, _ in }
             lastFailure = nil
+            if let vector = response.vector {
+                storeCachedVector(vector, for: text)
+            }
             return response.vector
         } catch {
             lastFailure = error.localizedDescription
+            clearVectorCache()
             state = .offloaded
             return nil
         }
@@ -225,7 +237,38 @@ final class PhotoEncoderStore {
         inFlight?.cancel()
         pressureSource?.cancel()
         pressureSource = nil
+        clearVectorCache()
         client.shutdown()
+    }
+
+    private func cachedVector(for text: String) -> [Float]? {
+        guard let vector = vectorCache[text] else { return nil }
+        if vectorCacheOrder.last != text,
+           let idx = vectorCacheOrder.firstIndex(of: text) {
+            vectorCacheOrder.remove(at: idx)
+            vectorCacheOrder.append(text)
+        }
+        return vector
+    }
+
+    private func storeCachedVector(_ vector: [Float], for text: String) {
+        if vectorCache[text] == nil {
+            if vectorCacheOrder.count >= Self.maxCachedVectors {
+                let evicted = vectorCacheOrder.removeFirst()
+                vectorCache.removeValue(forKey: evicted)
+            }
+            vectorCacheOrder.append(text)
+        } else if vectorCacheOrder.last != text,
+                  let idx = vectorCacheOrder.firstIndex(of: text) {
+            vectorCacheOrder.remove(at: idx)
+            vectorCacheOrder.append(text)
+        }
+        vectorCache[text] = vector
+    }
+
+    private func clearVectorCache() {
+        vectorCache.removeAll(keepingCapacity: false)
+        vectorCacheOrder.removeAll(keepingCapacity: false)
     }
 
     // MARK: - Internals

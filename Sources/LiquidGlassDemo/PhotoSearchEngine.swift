@@ -90,7 +90,8 @@ enum PhotoSearchEngine {
                         documentsByID: documentsByID,
                         stats: stats,
                         limit: limit,
-                        revision: revision
+                        revision: revision,
+                        snapshot: nil
                     )
                 }
             }
@@ -156,7 +157,8 @@ enum PhotoSearchEngine {
                 documentsByID: snapshot.documentsByID,
                 stats: stats,
                 limit: limit,
-                revision: revision
+                revision: revision,
+                snapshot: snapshot
             )
         }
     }
@@ -176,7 +178,8 @@ enum PhotoSearchEngine {
         documentsByID: [String: Document],
         stats: PhotoLibraryStats,
         limit: Int,
-        revision: String
+        revision: String,
+        snapshot: Snapshot?
     ) throws -> PhotoSearchDatabase.Output {
         let strongTextIDs = Set(
             lexical.filter { $0.textCoverage >= minTextCoverage }.map(\.document.assetID)
@@ -197,7 +200,21 @@ enum PhotoSearchEngine {
 
         let limited = Array(ordered.prefix(limit))
         let winnerIDs = limited.compactMap { documentsByID[$0.assetID] != nil ? $0.assetID : nil }
-        let hydrated = try loadHydratedPhotos(db, for: winnerIDs)
+        var hydrated: [String: IndexedPhoto]
+        let missingIDs: [String]
+        if let snapshot {
+            (hydrated, missingIDs) = snapshot.cachedHydrated(for: winnerIDs)
+        } else {
+            hydrated = [:]
+            missingIDs = winnerIDs
+        }
+        if !missingIDs.isEmpty {
+            let fetched = try loadHydratedPhotos(db, for: missingIDs)
+            snapshot?.storeHydrated(fetched)
+            for (id, photo) in fetched {
+                hydrated[id] = photo
+            }
+        }
         let photos = limited.compactMap { result -> IndexedPhoto? in
             guard documentsByID[result.assetID] != nil, var photo = hydrated[result.assetID] else { return nil }
             photo.matchEvidence = PhotoMatchEvidence(textMatched: result.textCoverage > 0,
@@ -816,6 +833,8 @@ enum PhotoSearchEngine {
     }
 
     private final class Snapshot: NSObject {
+        private static let maxHydratedCacheEntries = 512
+
         let revision: String
         let documents: [Document]
         let textArena: [UInt8]
@@ -823,6 +842,8 @@ enum PhotoSearchEngine {
         let hasFTS: Bool
         let stats: PhotoLibraryStats
         let embeddings: EmbeddingMatrix?
+        private let hydratedCache: OSAllocatedUnfairLock<[String: IndexedPhoto]>
+
         init(
             revision: String,
             documents: [Document],
@@ -830,7 +851,8 @@ enum PhotoSearchEngine {
             documentsByID: [String: Document],
             hasFTS: Bool,
             stats: PhotoLibraryStats,
-            embeddings: EmbeddingMatrix?
+            embeddings: EmbeddingMatrix?,
+            hydratedSeed: [String: IndexedPhoto] = [:]
         ) {
             self.revision = revision
             self.documents = documents
@@ -839,7 +861,41 @@ enum PhotoSearchEngine {
             self.hasFTS = hasFTS
             self.stats = stats
             self.embeddings = embeddings
+            self.hydratedCache = OSAllocatedUnfairLock(initialState: hydratedSeed)
         }
+
+        func snapshotHydratedEntries() -> [String: IndexedPhoto] {
+            hydratedCache.withLock { $0 }
+        }
+
+        func cachedHydrated(for ids: [String]) -> (hits: [String: IndexedPhoto], misses: [String]) {
+            hydratedCache.withLock { cache in
+                var hits: [String: IndexedPhoto] = [:]
+                hits.reserveCapacity(ids.count)
+                var misses: [String] = []
+                for id in ids {
+                    if let photo = cache[id] {
+                        hits[id] = photo
+                    } else {
+                        misses.append(id)
+                    }
+                }
+                return (hits, misses)
+            }
+        }
+
+        func storeHydrated(_ photos: [String: IndexedPhoto]) {
+            guard !photos.isEmpty else { return }
+            hydratedCache.withLock { cache in
+                if cache.count + photos.count > Self.maxHydratedCacheEntries {
+                    cache.removeAll(keepingCapacity: true)
+                }
+                for (id, photo) in photos {
+                    cache[id] = photo
+                }
+            }
+        }
+
         var cost: Int {
             let docsCost = textArena.count + (documents.count * 128)
             let embeddingsCost = embeddings.map { matrix in
@@ -867,22 +923,31 @@ enum PhotoSearchEngine {
         let existing = cache.storage.object(forKey: path as NSString)
         let current = existing?.revision == revision ? existing : nil
         if let current, !needsVectors || current.embeddings != nil { return current }
-        let stats = try current?.stats ?? loadStats(db)
+        let stats: PhotoLibraryStats
         let documents: [Document]
         let textArena: [UInt8]
         let documentsByID: [String: Document]
+        let hydratedSeed: [String: IndexedPhoto]
         if let current {
+            stats = current.stats
             documents = current.documents
             textArena = current.textArena
             documentsByID = current.documentsByID
+            hydratedSeed = current.snapshotHydratedEntries()
         } else {
-            (documents, textArena) = try loadDocuments(db, expectedCount: stats.total)
+            let totalHint = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM assets WHERE is_available = 1") ?? 0
+            let failed = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM processing_skips") ?? 0
+            let loaded = try loadDocuments(db, expectedCount: totalHint)
+            documents = loaded.documents
+            textArena = loaded.textArena
+            stats = PhotoLibraryStats(total: documents.count, indexed: loaded.indexedCount, failed: failed)
             var map: [String: Document] = [:]
             map.reserveCapacity(documents.count)
             for doc in documents where map[doc.assetID] == nil {
                 map[doc.assetID] = doc
             }
             documentsByID = map
+            hydratedSeed = [:]
         }
         let hasFTS = try current?.hasFTS ?? databaseHasFTS(db)
         let embeddings = try needsVectors ? loadEmbeddings(db, expectedCount: stats.total) : nil
@@ -893,7 +958,8 @@ enum PhotoSearchEngine {
             documentsByID: documentsByID,
             hasFTS: hasFTS,
             stats: stats,
-            embeddings: embeddings
+            embeddings: embeddings,
+            hydratedSeed: hydratedSeed
         )
         cache.storage.setObject(snapshot, forKey: path as NSString, cost: snapshot.cost)
         return snapshot
@@ -1362,7 +1428,17 @@ enum PhotoSearchEngine {
     }
 
     private static func deduped(_ values: [String]) -> [String] {
+        if values.count <= 1 { return values }
+        if values.count <= 8 {
+            var out: [String] = []
+            out.reserveCapacity(values.count)
+            for value in values where !out.contains(value) {
+                out.append(value)
+            }
+            return out
+        }
         var seen: Set<String> = []
+        seen.reserveCapacity(values.count)
         return values.filter { seen.insert($0).inserted }
     }
 
@@ -1397,7 +1473,7 @@ enum PhotoSearchEngine {
 
     /// Appends lowercased UTF-8 bytes from a SQLite TEXT column directly into `arena`,
     /// avoiding Swift String allocation for ASCII and UTF-8 scalar ranges that are
-    /// provably invariant under Unicode `.lowercased()`.
+    /// exhaustively verified invariant across all 1,114,112 Unicode scalars under `.lowercased()`.
     private static func appendLowercasedUTF8(
         from row: Row,
         atIndex columnIndex: Int,
@@ -1415,6 +1491,21 @@ enum PhotoSearchEngine {
                 while index < count {
                     let b = base[index]
                     if b < 0x80 {
+                        // Fast 8-byte SWAR check over ASCII runs.
+                        if index + 8 <= count {
+                            var word: UInt64 = 0
+                            memcpy(&word, base + index, 8)
+                            if (word & 0x8080_8080_8080_8080) == 0 {
+                                // Check if any byte in `word` is in 0x41...0x5A ('A'...'Z').
+                                let geA = word &+ 0x3F3F_3F3F_3F3F_3F3F
+                                let gtZ = word &+ 0x2525_2525_2525_2525
+                                if ((geA & ~gtZ) & 0x8080_8080_8080_8080) != 0 {
+                                    hasASCIIUpper = true
+                                }
+                                index += 8
+                                continue
+                            }
+                        }
                         if b >= 0x41 && b <= 0x5A { hasASCIIUpper = true }
                         index += 1
                     } else if b == 0xC2, index + 1 < count, (base[index + 1] & 0xC0) == 0x80 {
@@ -1423,6 +1514,52 @@ enum PhotoSearchEngine {
                               index + 1 < count,
                               (base[index + 1] == 0x97 || (base[index + 1] >= 0xA0 && base[index + 1] <= 0xBF)) {
                         index += 2
+                    } else if b == 0xC4,
+                              index + 1 < count,
+                              ((base[index + 1] >= 0x81 && base[index + 1] <= 0xB7 && (base[index + 1] & 1) == 1)
+                                || (base[index + 1] >= 0xB8 && base[index + 1] <= 0xBE && (base[index + 1] & 1) == 0)) {
+                        index += 2
+                    } else if b == 0xC5,
+                              index + 1 < count,
+                              ((base[index + 1] >= 0x80 && base[index + 1] <= 0x88 && (base[index + 1] & 1) == 0)
+                                || (base[index + 1] >= 0x8B && base[index + 1] <= 0xB7 && (base[index + 1] & 1) == 1)
+                                || (base[index + 1] >= 0xBA && base[index + 1] <= 0xBE && (base[index + 1] & 1) == 0)) {
+                        index += 2
+                    } else if b == 0xCE,
+                              index + 1 < count,
+                              base[index + 1] >= 0xB1 && base[index + 1] <= 0xBF {
+                        index += 2
+                    } else if b == 0xCF,
+                              index + 1 < count,
+                              base[index + 1] >= 0x80 && base[index + 1] <= 0x8B {
+                        index += 2
+                    } else if b == 0xD0,
+                              index + 1 < count,
+                              base[index + 1] >= 0xB0 && base[index + 1] <= 0xBF {
+                        index += 2
+                    } else if b == 0xD1,
+                              index + 1 < count,
+                              base[index + 1] >= 0x80 && base[index + 1] <= 0x9F {
+                        index += 2
+                    } else if b == 0xE0,
+                              index + 2 < count,
+                              base[index + 1] >= 0xA0 && base[index + 1] <= 0xBF,
+                              (base[index + 2] & 0xC0) == 0x80 {
+                        index += 3
+                    } else if b == 0xE1,
+                              index + 2 < count,
+                              (base[index + 1] & 0xC0) == 0x80,
+                              (base[index + 2] & 0xC0) == 0x80 {
+                        let b1 = base[index + 1]
+                        let b2 = base[index + 2]
+                        if (b1 == 0x83 && b2 >= 0x90)
+                            || (b1 >= 0x84 && b1 <= 0x8D)
+                            || (b1 >= 0x90 && b1 <= 0x9F) {
+                            index += 3
+                        } else {
+                            needsUnicode = true
+                            break
+                        }
                     } else if b == 0xE2,
                               index + 2 < count,
                               (base[index + 1] & 0xC0) == 0x80,
@@ -1430,6 +1567,7 @@ enum PhotoSearchEngine {
                         let b1 = base[index + 1]
                         let b2 = base[index + 2]
                         if b1 <= 0x83
+                            || (b1 == 0x84 && (b2 <= 0xA5 || (b2 >= 0xA7 && b2 <= 0xA9) || (b2 >= 0xAC && b2 <= 0xB1) || b2 >= 0xB3))
                             || (b1 == 0x86 && b2 >= 0x90)
                             || (b1 >= 0x87 && b1 <= 0x91)
                             || (b1 >= 0x94 && b1 <= 0xAF) {
@@ -1438,9 +1576,19 @@ enum PhotoSearchEngine {
                             needsUnicode = true
                             break
                         }
-                    } else if b >= 0xE3 && b <= 0xE9,
+                    } else if ((b >= 0xE3 && b <= 0xE9) || b == 0xEB || b == 0xEC),
                               index + 2 < count,
                               (base[index + 1] & 0xC0) == 0x80,
+                              (base[index + 2] & 0xC0) == 0x80 {
+                        index += 3
+                    } else if b == 0xEA,
+                              index + 2 < count,
+                              base[index + 1] >= 0xB0 && base[index + 1] <= 0xBF,
+                              (base[index + 2] & 0xC0) == 0x80 {
+                        index += 3
+                    } else if b == 0xED,
+                              index + 2 < count,
+                              base[index + 1] >= 0x80 && base[index + 1] <= 0x9E,
                               (base[index + 2] & 0xC0) == 0x80 {
                         index += 3
                     } else if b == 0xEF,
@@ -1448,8 +1596,10 @@ enum PhotoSearchEngine {
                               (base[index + 2] & 0xC0) == 0x80 {
                         let b1 = base[index + 1]
                         let b2 = base[index + 2]
-                        if (b1 == 0xBC && (b2 <= 0xA0 || b2 >= 0xBB))
-                            || (b1 == 0xBD && b2 <= 0xAF) {
+                        if (b1 >= 0xA4 && b1 <= 0xAB)
+                            || (b1 == 0xBC && (b2 <= 0xA0 || b2 >= 0xBB))
+                            || (b1 == 0xBD && b2 <= 0xAF)
+                            || (b1 == 0xBF && b2 >= 0xA0 && b2 <= 0xAE) {
                             index += 3
                         } else {
                             needsUnicode = true
@@ -1457,7 +1607,7 @@ enum PhotoSearchEngine {
                         }
                     } else if b == 0xF0,
                               index + 3 < count,
-                              base[index + 1] == 0x9F,
+                              (base[index + 1] == 0x9F || (base[index + 1] >= 0xA0 && base[index + 1] <= 0xAF)),
                               (base[index + 2] & 0xC0) == 0x80,
                               (base[index + 3] & 0xC0) == 0x80 {
                         index += 4
@@ -1488,8 +1638,9 @@ enum PhotoSearchEngine {
     private static func streamDocuments(
         from cursor: RowCursor,
         expectedCount: Int,
-        interval: DateInterval? = nil
-    ) throws -> (documents: [Document], textArena: [UInt8]) {
+        interval: DateInterval? = nil,
+        indexedFlagColumn: Int? = nil
+    ) throws -> (documents: [Document], textArena: [UInt8], indexedCount: Int) {
         var documents: [Document] = []
         var textArena: [UInt8] = []
         if expectedCount > 0 {
@@ -1498,6 +1649,7 @@ enum PhotoSearchEngine {
         }
 
         var rowIndex = 0
+        var indexedCount = 0
         while let row = try cursor.next() {
             if rowIndex.isMultiple(of: 64) { try Task.checkCancellation() }
             rowIndex += 1
@@ -1507,6 +1659,10 @@ enum PhotoSearchEngine {
                 guard let capturedAt,
                       let date = PhotoWorkerStatus.parseTimestamp(capturedAt),
                       date >= interval.start && date < interval.end else { continue }
+            }
+
+            if let indexedFlagColumn, (row[indexedFlagColumn] as Int?) == 1 {
+                indexedCount += 1
             }
 
             let (offset, length) = try appendLowercasedUTF8(from: row, atIndex: 3, into: &textArena)
@@ -1520,7 +1676,7 @@ enum PhotoSearchEngine {
                 )
             )
         }
-        return (documents, textArena)
+        return (documents, textArena, indexedCount)
     }
 
     private static func loadHydratedPhotos(
@@ -1531,6 +1687,7 @@ enum PhotoSearchEngine {
         let uniqueIDs = deduped(assetIDs)
         var result: [String: IndexedPhoto] = [:]
         result.reserveCapacity(uniqueIDs.count)
+        let annotationDecoder = JSONDecoder()
 
         let batchSize = 500
         var start = 0
@@ -1569,7 +1726,10 @@ enum PhotoSearchEngine {
                 let durationSeconds: Double? = assetType == "video"
                     ? IndexedPhoto.videoDuration(from: row[9])
                     : nil
-                let annotationJSON: String? = row[11]
+                let annotation: PhotoAnnotation? = try row.withUnsafeData(atIndex: 11) { data in
+                    guard let data else { return nil }
+                    return PhotoAnnotation.decode(data: data, using: annotationDecoder)
+                }
                 result[assetID] = IndexedPhoto(
                     id: assetID,
                     thumbnailPath: row[3],
@@ -1581,7 +1741,7 @@ enum PhotoSearchEngine {
                     assetType: assetType,
                     shortCaption: row[2],
                     model: row[10],
-                    annotation: PhotoAnnotation.decode(annotationJSON),
+                    annotation: annotation,
                     durationSeconds: durationSeconds
                 )
             }
@@ -1623,22 +1783,27 @@ enum PhotoSearchEngine {
             arguments.append(assetType)
         }
         let cursor = try Row.fetchCursor(db, sql: sql, arguments: StatementArguments(arguments))
-        return try streamDocuments(from: cursor, expectedCount: 0, interval: interval)
+        let streamed = try streamDocuments(from: cursor, expectedCount: 0, interval: interval)
+        return (streamed.documents, streamed.textArena)
     }
 
-    private static func loadDocuments(_ db: Database, expectedCount: Int) throws -> (documents: [Document], textArena: [UInt8]) {
+    private static func loadDocuments(
+        _ db: Database,
+        expectedCount: Int
+    ) throws -> (documents: [Document], textArena: [UInt8], indexedCount: Int) {
         let sql = """
             SELECT
                 a.id AS asset_id,
                 COALESCE(d.asset_type, CASE WHEN json_extract(a.metadata_json, '$.media_type')='video' THEN 'video' ELSE 'other' END) AS asset_type,
                 a.captured_at,
-                COALESCE(d.search_text, '') AS search_text
+                COALESCE(d.search_text, '') AS search_text,
+                CASE WHEN d.asset_id IS NOT NULL THEN 1 ELSE 0 END AS is_indexed
             FROM assets AS a
             LEFT JOIN search_docs AS d ON d.asset_id = a.id
             WHERE a.is_available = 1
             """
         let cursor = try Row.fetchCursor(db, sql: sql)
-        return try streamDocuments(from: cursor, expectedCount: expectedCount)
+        return try streamDocuments(from: cursor, expectedCount: expectedCount, indexedFlagColumn: 4)
     }
 
     static func loadStats(_ db: Database) throws -> PhotoLibraryStats {

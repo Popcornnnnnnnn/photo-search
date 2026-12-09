@@ -190,6 +190,60 @@ enum StubHost {
         #expect(store.state == .offloaded)
     }
 
+    @Test func decodesBase64Float32VectorAndCachesRepeatQueriesUntilOffload() async throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("photo-search-b64-stub-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let countFile = directory.appendingPathComponent("embed-count.txt")
+        let expected: [Float] = [0.25, -0.5, 0.75, 0.125]
+        let b64 = expected.withUnsafeBytes { Data($0).base64EncodedString() }
+        let scriptPath = directory.appendingPathComponent("stub-b64-host.sh")
+        let body = """
+        #!/bin/zsh
+        while read -r line; do
+          case "$line" in
+            *'"load"'*)
+              print -r -- '{"event":"loaded","dimensions":4,"reused":false,"resident_bytes":1024,"backend":"mlx-text-4bit"}'
+              ;;
+            *'"offload"'*)
+              print -r -- '{"event":"offloaded","dimensions":4,"resident_bytes":0,"backend":"mlx-text-4bit"}'
+              ;;
+            *'"embed"'*)
+              print -r -- "hit" >> "\(countFile.path)"
+              print -r -- '{"event":"vector","dimensions":4,"vector_f32_b64":"\(b64)"}'
+              ;;
+          esac
+        done
+        """
+        try body.write(to: scriptPath, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath.path)
+
+        let store = PhotoEncoderStore(
+            client: PhotoEncoderClient(command: ["/bin/zsh", scriptPath.path]),
+            idleTimeout: .seconds(60)
+        )
+        defer { store.shutdown() }
+
+        #expect(await store.prepare())
+        let first = await store.embed("coffee")
+        let second = await store.embed("coffee")
+        #expect(first == expected)
+        #expect(second == expected)
+        let hitsBeforeOffload = (try? String(contentsOf: countFile, encoding: .utf8))?
+            .split(separator: "\n").count ?? 0
+        #expect(hitsBeforeOffload == 1)
+
+        await store.offload()
+        #expect(await store.prepare())
+        let afterOffload = await store.embed("coffee")
+        #expect(afterOffload == expected)
+        let hitsAfterOffload = (try? String(contentsOf: countFile, encoding: .utf8))?
+            .split(separator: "\n").count ?? 0
+        #expect(hitsAfterOffload == 2)
+    }
+
     private func makeCommandDispatchingHost() throws -> StubHost.Script {
         let directory = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("photo-search-store-stub-\(UUID().uuidString)")

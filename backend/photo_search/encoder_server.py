@@ -10,6 +10,8 @@ line on stdout. Diagnostics go to stderr.
 
 from __future__ import annotations
 
+from array import array
+import base64
 import json
 import sys
 import traceback
@@ -75,13 +77,18 @@ def _offload() -> None:
     })
 
 
-def _embed(text: str) -> None:
+def _embed(text: str, fmt: str | None = None) -> None:
     if not text.strip():
         _emit({"event": "error", "error": "empty text"})
         return
     # A query needs the model; load it first and stream the stages to the app.
     _load(announce=False)
-    _emit({"event": "vector", "dimensions": DIMENSIONS, "vector": list(embed_query(text))})
+    vec = embed_query(text)
+    if fmt == "f32_b64":
+        encoded = base64.b64encode(array("f", vec).tobytes()).decode("ascii")
+        _emit({"event": "vector", "dimensions": DIMENSIONS, "vector_f32_b64": encoded})
+        return
+    _emit({"event": "vector", "dimensions": DIMENSIONS, "vector": list(vec)})
 
 
 def serve() -> int:
@@ -110,7 +117,8 @@ def serve() -> int:
             elif command == "offload":
                 _offload()
             elif command == "embed":
-                _embed(str(request.get("text", "")))
+                fmt = request.get("format")
+                _embed(str(request.get("text", "")), fmt=str(fmt) if fmt is not None else None)
             elif command == "quit":
                 _offload()
                 return 0

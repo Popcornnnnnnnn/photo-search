@@ -870,4 +870,84 @@ import Testing
         #expect(try PhotoSearchEngine.search(query: "ａｂｃｄ", section: .all, databasePath: fixture.path).photos.map(\.id) == ["fullwidth-latin"])
         #expect(try PhotoSearchEngine.search(query: "café", section: .all, databasePath: fixture.path).photos.map(\.id) == ["accented"])
     }
+
+    @Test func fastTimestampParserMatchesISO8601DateFormatter() throws {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+
+        let validSamples = [
+            "2026-01-01T00:00:00Z",
+            "2025-11-18T14:23:45+08:00",
+            "2024-02-29T23:59:59-05:30",
+            "2026-03-04T09:12:33.123Z",
+            "2026-03-04T09:12:33.5+08:00",
+        ]
+        for sample in validSamples {
+            let expected = withFrac.date(from: sample) ?? plain.date(from: sample)
+            let actual = PhotoWorkerStatus.parseTimestamp(sample)
+            let exp = try #require(expected)
+            let act = try #require(actual)
+            #expect(abs(act.timeIntervalSince1970 - exp.timeIntervalSince1970) < 1e-6)
+        }
+        // Microsecond precision is preserved accurately (within 1 ms of ISO8601DateFormatter's ms truncation).
+        let micro = try #require(PhotoWorkerStatus.parseTimestamp("2026-03-04T09:12:33.123456Z"))
+        let microBase = try #require(withFrac.date(from: "2026-03-04T09:12:33.123Z"))
+        #expect(abs(micro.timeIntervalSince1970 - (microBase.timeIntervalSince1970 + 0.000456)) < 1e-6)
+        #expect(PhotoWorkerStatus.parseTimestamp("2025-02-29T12:00:00Z") == plain.date(from: "2025-02-29T12:00:00Z"))
+        #expect(PhotoWorkerStatus.parseTimestamp("not-a-timestamp") == nil)
+    }
+
+    @Test func photoAnnotationExplicitCodingKeysAndHydratedCacheInvalidation() throws {
+        let json = """
+        {
+          "asset_type": "photo",
+          "short_caption": "Coffee receipt",
+          "detailed_description": "Printed paper receipt on wooden desk",
+          "entities": ["latte", "cafe"],
+          "actions": ["ordering"],
+          "scene": "coffee shop",
+          "topics": ["food"],
+          "time_clues": ["morning"],
+          "location_clues": ["Shanghai"],
+          "observed_facts": ["price 32 RMB"],
+          "inferences": ["breakfast"],
+          "uncertainties": ["exact branch"],
+          "search_terms": ["receipt", "coffee"]
+        }
+        """
+        let decoded = try #require(PhotoAnnotation.decode(json))
+        #expect(decoded.assetType == "photo")
+        #expect(decoded.shortCaption == "Coffee receipt")
+        #expect(decoded.detailedDescription == "Printed paper receipt on wooden desk")
+        #expect(decoded.entities == ["latte", "cafe"])
+        #expect(decoded.actions == ["ordering"])
+        #expect(decoded.scene == "coffee shop")
+        #expect(decoded.topics == ["food"])
+        #expect(decoded.timeClues == ["morning"])
+        #expect(decoded.locationClues == ["Shanghai"])
+        #expect(decoded.observedFacts == ["price 32 RMB"])
+        #expect(decoded.inferences == ["breakfast"])
+        #expect(decoded.uncertainties == ["exact branch"])
+        #expect(decoded.searchTerms == ["receipt", "coffee"])
+
+        // Verify hydrated cache on Snapshot invalidates when underlying annotation changes
+        let fixture = try makeFixture()
+        defer { cleanUp(fixture) }
+        try addPhoto(fixture.path, id: "p1", caption: "猫咪窗台")
+        PhotoSearchEngine.clearCache()
+        let first = try PhotoSearchEngine.search(query: "猫咪", section: .all, databasePath: fixture.path)
+        #expect(first.photos.first?.shortCaption == "猫咪窗台")
+
+        let writer = try DatabaseQueue(path: fixture.path)
+        try writer.write { db in
+            try db.execute(
+                sql: "UPDATE search_docs SET short_caption = '猫咪新标题' WHERE asset_id = 'p1'"
+            )
+        }
+        try writer.close()
+
+        let second = try PhotoSearchEngine.search(query: "猫咪", section: .all, databasePath: fixture.path)
+        #expect(second.photos.first?.shortCaption == "猫咪新标题")
+    }
 }

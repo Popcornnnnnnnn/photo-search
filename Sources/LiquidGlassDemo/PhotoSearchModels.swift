@@ -178,10 +178,29 @@ struct PhotoAnnotation: Decodable, Hashable, Sendable {
     var uncertainties: [String]?
     var searchTerms: [String]?
 
+    private enum CodingKeys: String, CodingKey {
+        case assetType = "asset_type"
+        case shortCaption = "short_caption"
+        case detailedDescription = "detailed_description"
+        case entities
+        case actions
+        case scene
+        case topics
+        case timeClues = "time_clues"
+        case locationClues = "location_clues"
+        case observedFacts = "observed_facts"
+        case inferences
+        case uncertainties
+        case searchTerms = "search_terms"
+    }
+
     static func decode(_ json: String?) -> PhotoAnnotation? {
         guard let json, let data = json.data(using: .utf8) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decode(data: data, using: JSONDecoder())
+    }
+
+    static func decode(data: Data, using decoder: JSONDecoder) -> PhotoAnnotation? {
+        guard !data.isEmpty else { return nil }
         return try? decoder.decode(Self.self, from: data)
     }
 }

@@ -13,6 +13,9 @@ enum PhotoSearchIndex {
             configuration.busyMode = .timeout(5.0)
             configuration.prepareDatabase { db in
                 try db.execute(sql: "PRAGMA query_only = ON")
+                // Allow SQLite to memory-map the read-only index file (clamped by file
+                // size and OS limits), cutting cold sequential scan and BLOB read I/O.
+                try? db.execute(sql: "PRAGMA mmap_size = 1073741824")
             }
             database = try DatabaseQueue(path: path, configuration: configuration)
         }

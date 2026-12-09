@@ -53,3 +53,20 @@ class EncoderServerTests(unittest.TestCase):
         self.assertEqual(events[0]["resident_bytes"], 1234)
         self.assertEqual(events[1]["backend"], "mlx-4bit-text")
         self.assertEqual(events[1]["resident_bytes"], 0)
+
+    def test_embed_f32_b64_format_roundtrips_float32_vector(self):
+        from array import array
+        import base64
+
+        events = []
+        sample = (0.25, -0.5, 0.75, 0.125)
+        with patch.object(encoder_server, "_emit", side_effect=events.append), \
+             patch.object(encoder_server, "is_loaded", return_value=True), \
+             patch.object(encoder_server, "embed_query", return_value=sample):
+            encoder_server._embed("约会", fmt="f32_b64")
+        self.assertEqual([e["event"] for e in events], ["vector"])
+        self.assertNotIn("vector", events[0])
+        raw = base64.b64decode(events[0]["vector_f32_b64"])
+        decoded = array("f")
+        decoded.frombytes(raw)
+        self.assertEqual(list(decoded), list(sample))

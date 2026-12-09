@@ -2,6 +2,7 @@ import Darwin
 import Dispatch
 import Foundation
 import GRDB
+import os
 
 enum PhotoSearchBridge {
     static let protocolVersion = 1
@@ -687,11 +688,24 @@ enum PhotoSearchBridgeHandler {
 
     // MARK: - Helpers
 
+    private static let readyReaders = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
     private static func databaseExistsAndReady(at path: String) -> Bool {
-        guard FileManager.default.fileExists(atPath: path) else { return false }
-        return (try? PhotoSearchDatabase.read(at: path) { db in
+        guard let reader = try? PhotoSearchIndex.reader(at: path) else { return false }
+        let key = reader.identity
+        if readyReaders.withLock({ $0.contains(key) }) {
+            return true
+        }
+        let exists = (try? reader.database.read { db in
             try db.tableExists("assets")
         }) ?? false
+        if exists {
+            readyReaders.withLock { cache in
+                if cache.count >= 16 { cache.removeAll(keepingCapacity: true) }
+                cache.insert(key)
+            }
+        }
+        return exists
     }
 
     private static func photosOpenableIDs(

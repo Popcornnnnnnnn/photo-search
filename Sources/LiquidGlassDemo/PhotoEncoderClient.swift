@@ -76,7 +76,7 @@ final class PhotoEncoderClient: @unchecked Sendable {
             case .status: ["command": "status"]
             case .load: ["command": "load"]
             case .offload: ["command": "offload"]
-            case .embed(let text): ["command": "embed", "text": text]
+            case .embed(let text): ["command": "embed", "text": text, "format": "f32_b64"]
             case .quit: ["command": "quit"]
             }
         }
@@ -189,12 +189,19 @@ final class PhotoEncoderClient: @unchecked Sendable {
                 stop()
                 throw Failure(message: event["error"] as? String ?? "The visual search helper failed.")
             case request.terminalEvent:
+                let vector: [Float]?
+                if let b64 = event["vector_f32_b64"] as? String,
+                   let decoded = Self.decodeFloat32Base64(b64) {
+                    vector = decoded
+                } else {
+                    vector = (event["vector"] as? [Double])?.map(Float.init)
+                }
                 return Response(
                     event: name,
                     loaded: event["loaded"] as? Bool,
                     residentBytes: event["resident_bytes"] as? Int,
                     dimensions: event["dimensions"] as? Int,
-                    vector: (event["vector"] as? [Double])?.map(Float.init),
+                    vector: vector,
                     backend: event["backend"] as? String
                 )
             default:
@@ -248,7 +255,7 @@ final class PhotoEncoderClient: @unchecked Sendable {
                 throw Failure(message: "The visual search helper could not be read.")
             }
             if result == 0 { continue }
-            var bytes = [UInt8](repeating: 0, count: 4096)
+            var bytes = [UInt8](repeating: 0, count: 65_536)
             let count = Darwin.read(output.fileDescriptor, &bytes, bytes.count)
             if count < 0, errno == EINTR { continue }
             guard count > 0 else { throw Failure(message: "The visual search helper stopped.") }
@@ -256,6 +263,17 @@ final class PhotoEncoderClient: @unchecked Sendable {
             guard buffer.count <= 1024 * 1024 else {
                 throw Failure(message: "The visual search helper returned an oversized response.")
             }
+        }
+    }
+
+    private static func decodeFloat32Base64(_ encoded: String) -> [Float]? {
+        guard let raw = Data(base64Encoded: encoded),
+              raw.count % MemoryLayout<Float>.size == 0 else { return nil }
+        let count = raw.count / MemoryLayout<Float>.size
+        guard count > 0 else { return [] }
+        return [Float](unsafeUninitializedCapacity: count) { buffer, initializedCount in
+            _ = raw.copyBytes(to: buffer)
+            initializedCount = count
         }
     }
 
