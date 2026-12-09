@@ -61,3 +61,9 @@
 ## Guardrails
 
 - Keep the two theme tables (`ThemeStore.palettes` and `ThemeSwatch.all`) in sync — they share `ThemeID`.
+
+## Raycast Extension
+
+- Whenever you edit any file under `raycast/`, run `./scripts/refresh_raycast.sh` before finishing so `~/.config/raycast/extensions/photo-search` is compiled (`npm run build` / `ray build -e dist`) and refreshed in Raycast without a background watcher.
+- Do **not** leave `npm run dev` (`ray develop`) running in the background or ask the user to keep a terminal window open; use it only interactively when live logs are needed and stop it afterward.
+- Run `./scripts/install_git_hooks.sh` once per clone to enable automatic Raycast rebuilds on Git commits, merges/pulls, branch checkouts, and rebases touching `raycast/`.

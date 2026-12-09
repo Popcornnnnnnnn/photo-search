@@ -8,11 +8,11 @@
 /* eslint-disable @typescript-eslint/ban-types */
 
 type ExtensionPreferences = {
-  /** Search Mode - Hybrid shows instant text/OCR hits first and reranks with local visual AI via the running Photo Search app. */
+  /** Search Mode - Hybrid shows instant text/OCR hits first and reranks with local visual AI via the headless Photo Search bridge. */
   "searchMode": "hybrid" | "lexical",
   /** Default Photo Action - Primary action triggered by Return (↵) on a photo in Raycast. */
   "defaultPhotoAction": "openInApplePhotos" | "openInPhotoSearch" | "inspect" | "copyImage" | "quickLook",
-  /** Auto-Start Photo Search in Background - Launch Photo Search silently in the background when hybrid visual search is needed. */
+  /** Auto-Start Background Search Bridge - Start a headless background search bridge for hybrid visual search without launching Photo Search.app. */
   "autoStartCompanion": boolean,
   /** Photo Search App Path - Path to the installed Photo Search companion app bundle. */
   "appPath": string,

@@ -134,6 +134,49 @@ class VideoTests(unittest.TestCase):
             with self.assertRaisesRegex(NativeHelperError, "changed or is unavailable"):
                 export_video_for_indexing("v/0", "version-1", self.root)
 
+    def test_on_demand_export_accepts_video_mov_and_mp4_inside_output_dir(self):
+        for filename in ("video.mov", "video.mp4"):
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                target = out_dir / filename
+                target.write_bytes(b"video bytes")
+
+                def succeed(arguments, **kwargs):
+                    (out_dir / "result.json").write_text(json.dumps({"video": str(target)}))
+                    return Mock(returncode=0, stderr="")
+
+                with patch("photo_search.native.ensure_native"), patch("photo_search.native.subprocess.run", side_effect=succeed):
+                    exported = export_video_for_indexing("v/0", "version-1", out_dir)
+                self.assertEqual(exported, target.resolve())
+
+    def test_on_demand_export_rejects_unsafe_or_unexpected_video_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            out_dir = base / "out"
+            out_dir.mkdir()
+            outside = base / "outside.mov"
+            outside.write_bytes(b"outside")
+            nested_dir = out_dir / "nested"
+            nested_dir.mkdir()
+            nested = nested_dir / "video.mov"
+            nested.write_bytes(b"nested")
+            symlink = out_dir / "video.mov"
+            symlink.symlink_to(outside)
+            unexpected = out_dir / "other.mov"
+            unexpected.write_bytes(b"other")
+            bad_ext = out_dir / "video.m-v"
+            bad_ext.write_bytes(b"bad")
+            missing = out_dir / "video.mp4"
+
+            for candidate in (outside, nested, symlink, unexpected, bad_ext, missing):
+                def respond(arguments, **kwargs):
+                    (out_dir / "result.json").write_text(json.dumps({"video": str(candidate)}))
+                    return Mock(returncode=0, stderr="")
+
+                with patch("photo_search.native.ensure_native"), patch("photo_search.native.subprocess.run", side_effect=respond):
+                    with self.assertRaisesRegex(NativeHelperError, "did not produce the requested video"):
+                        export_video_for_indexing("v/0", "version-1", out_dir)
+
     def test_persistent_video_export_failure_is_isolated_after_retries(self):
         with patch("photo_search.indexer.QwenClient"), \
              patch("photo_search.indexer.index_video", side_effect=NativeHelperError("unavailable")):
