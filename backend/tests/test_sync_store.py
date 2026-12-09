@@ -484,3 +484,103 @@ class SyncStoreTests(unittest.TestCase):
         self.assertEqual(pull_res["missing_or_incomplete"], ["manifest.json"])
         self.assertIsNone(status_res["remote_manifest"])
         self.assertEqual(req_dl.call_count, 2)
+
+    def test_compaction_does_not_prune_deltas_before_manifest_update(self):
+        self._add_photo(self.writer_db, "a1", caption="sunset beach", cloud_id="CLOUD-1")
+        sync_push(self.writer_db, sync_dir=self.sync_dir, compact_delta_limit=1)
+        self._add_photo(self.writer_db, "a2", caption="mountain lake", cloud_id="CLOUD-2")
+        sync_push(self.writer_db, sync_dir=self.sync_dir, compact_delta_limit=1)
+
+        with patch(
+            "photo_search.sync_store._atomic_write_text",
+            side_effect=RuntimeError("simulated crash before manifest.json write"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                sync_push(self.writer_db, sync_dir=self.sync_dir, compact_delta_limit=1)
+
+        manifest = json.loads((self.sync_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["latest_seq"], 2)
+        for delta in manifest["deltas"]:
+            self.assertTrue((self.sync_dir / delta["path"]).is_file())
+
+        pull_res = sync_pull(self.reader_db, sync_dir=self.sync_dir, resolve_photos=False)
+        self.assertEqual(pull_res["status"], "pulled")
+        self.assertEqual(pull_res["seq"], 2)
+
+    def test_writer_recovers_with_snapshot_when_crashed_after_manifest_write(self):
+        self._add_photo(self.writer_db, "a1", caption="sunset beach", cloud_id="CLOUD-1")
+
+        with patch.object(
+            self.writer_db,
+            "transaction",
+            side_effect=RuntimeError("simulated crash before sync_published commit"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                sync_push(self.writer_db, sync_dir=self.sync_dir, compact_delta_limit=1)
+
+        with self.writer_db.transaction() as conn:
+            conn.execute("UPDATE assets SET is_available=0 WHERE id='a1'")
+
+        push_res = sync_push(self.writer_db, sync_dir=self.sync_dir, compact_delta_limit=1)
+        self.assertEqual(push_res["status"], "pushed_snapshot")
+        self.assertEqual(push_res["seq"], 2)
+        self.assertEqual(push_res["assets"], 0)
+
+        pull_res = sync_pull(self.reader_db, sync_dir=self.sync_dir, resolve_photos=False)
+        self.assertEqual(pull_res["status"], "pulled")
+        self.assertEqual(pull_res["seq"], 2)
+        reader_avail = self.reader_db.conn.execute(
+            "SELECT COUNT(*) FROM assets WHERE is_available=1"
+        ).fetchone()[0]
+        self.assertEqual(reader_avail, 0)
+
+    def test_reader_pull_rolls_back_atomically_on_mid_apply_failure_and_edeadlk(self):
+        import errno
+
+        self._add_photo(self.writer_db, "a1", caption="sunset beach", cloud_id="CLOUD-1")
+        sync_push(self.writer_db, sync_dir=self.sync_dir, compact_delta_limit=5)
+        self._add_photo(self.writer_db, "a2", caption="mountain lake", cloud_id="CLOUD-2")
+        delta = sync_push(self.writer_db, sync_dir=self.sync_dir, compact_delta_limit=5)
+        self.assertEqual(delta["status"], "pushed_delta")
+
+        real_gzip_open = gzip.open
+        calls = {"n": 0}
+
+        def fail_on_second_chunk(path, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+            return real_gzip_open(path, *args, **kwargs)
+
+        with (
+            patch("photo_search.sync_store.gzip.open", side_effect=fail_on_second_chunk),
+            patch("photo_search.sync_store._request_icloud_download") as req_dl,
+        ):
+            res = sync_pull(self.reader_db, sync_dir=self.sync_dir, resolve_photos=False)
+
+        self.assertEqual(res["status"], "waiting_for_icloud_download")
+        self.assertEqual(res["missing_or_incomplete"], [delta["chunk_path"]])
+        req_dl.assert_called_once_with(self.sync_dir / delta["chunk_path"])
+
+        ro = sqlite3.connect(self.root / "reader.sqlite3")
+        try:
+            self.assertEqual(ro.execute("SELECT COUNT(*) FROM assets").fetchone()[0], 0)
+            self.assertEqual(ro.execute("SELECT COUNT(*) FROM search_fts").fetchone()[0], 0)
+            self.assertIsNone(
+                ro.execute("SELECT value FROM sync_state WHERE key='applied_seq'").fetchone()
+            )
+        finally:
+            ro.close()
+
+        # Subsequent clean pull applies both chunks atomically.
+        ok = sync_pull(self.reader_db, sync_dir=self.sync_dir, resolve_photos=False)
+        self.assertEqual(ok["status"], "pulled")
+        self.assertEqual(ok["seq"], 2)
+        self.assertEqual(
+            self.reader_db.conn.execute("SELECT COUNT(*) FROM assets WHERE is_available=1").fetchone()[0],
+            2,
+        )
+        self.assertEqual(
+            self.reader_db.conn.execute("SELECT COUNT(*) FROM search_fts").fetchone()[0],
+            2,
+        )

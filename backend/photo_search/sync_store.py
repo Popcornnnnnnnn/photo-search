@@ -39,7 +39,6 @@ SYNC_FORMAT = "photo-search-sync-v1"
 PHOTO_SOURCE_KINDS = ("apple-photos", "apple-photos-full", "apple-photos-benchmark")
 DEFAULT_COMPACT_DELTA_LIMIT = 50
 STRIPPED_METADATA_KEYS = frozenset({"preview_mtime_ns", "preview_size", "original_path"})
-APPLY_BATCH_SIZE = 250
 _IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES = 3
 _IOPOL_SCOPE_PROCESS = 0
 _IOPOL_MATERIALIZE_DATALESS_FILES_ON = 2
@@ -389,11 +388,15 @@ def sync_push(
     }
 
     existing_deltas = list(existing_manifest.get("deltas") or []) if existing_manifest else []
+    published_seq = int(db.get_sync_state("published_seq") or 0)
+    manifest_seq = int(existing_manifest["latest_seq"]) if existing_manifest else 0
+    published_out_of_sync = existing_manifest is not None and published_seq != manifest_seq
     upserts = [aid for aid, (_, digest) in bundles.items() if published.get(aid) != digest]
     tombstones = sorted(set(published) - set(bundles)) if existing_manifest is not None else []
     need_snapshot = (
         existing_manifest is None
         or full_snapshot
+        or published_out_of_sync
         or len(existing_deltas) >= compact_delta_limit
     )
 
@@ -411,6 +414,7 @@ def sync_push(
     prev_seq = int(existing_manifest["latest_seq"]) if existing_manifest else 0
     next_seq = prev_seq + 1
 
+    keep_snapshots: set[str] | None = None
     if need_snapshot:
         rel_path = f"snapshots/snapshot-{next_seq:06d}.jsonl.gz"
         chunk_path = target_dir / rel_path
@@ -438,7 +442,6 @@ def sync_push(
         keep_snapshots = {rel_path}
         if existing_manifest and existing_manifest.get("snapshot"):
             keep_snapshots.add(str(existing_manifest["snapshot"]["path"]))
-        pruned = _prune_old_chunks(target_dir, keep_snapshots)
         new_manifest = {
             "format": SYNC_FORMAT,
             "writer_id": writer_id,
@@ -475,7 +478,6 @@ def sync_push(
             "tombstones": len(tombstones),
             "created_at": now,
         }
-        pruned = 0
         new_manifest = {
             "format": SYNC_FORMAT,
             "writer_id": writer_id,
@@ -525,6 +527,10 @@ def sync_push(
                 """,
                 (key, value),
             )
+
+    # Prune obsolete snapshots and compacted deltas only after manifest.json
+    # and local sync_published state point to the new snapshot.
+    pruned = _prune_old_chunks(target_dir, keep_snapshots) if keep_snapshots is not None else 0
 
     return {
         "status": f"pushed_{kind}",
@@ -845,113 +851,122 @@ def _sync_pull_locked(
 
     applied_upserts = 0
     applied_tombstones = 0
-    for entry in chunks:
-        rel_path = str(entry["path"])
-        chunk_path = target_dir / rel_path
-        is_snapshot = rel_path.startswith("snapshots/")
-        seen_snapshot_ids: set[str] = set()
-        touched_delta_ids: set[str] = set()
-        batch: list[dict[str, Any]] = []
-
-        def flush_batch(records: list[dict[str, Any]]) -> None:
-            nonlocal applied_upserts, applied_tombstones
-            if not records:
-                return
-            with db.transaction() as conn:
-                for rec in records:
-                    rec_type = rec.get("type")
-                    if rec_type == "asset":
-                        aid = _apply_asset_record(conn, rec)
-                        applied_upserts += 1
-                        if is_snapshot:
-                            seen_snapshot_ids.add(aid)
-                        else:
-                            touched_delta_ids.add(aid)
-                    elif rec_type == "tombstone":
-                        aid = str(rec["asset_id"])
-                        conn.execute("UPDATE assets SET is_available=0 WHERE id=?", (aid,))
-                        conn.execute("DELETE FROM search_fts WHERE asset_id=?", (aid,))
-                        applied_tombstones += 1
-                        touched_delta_ids.add(aid)
-
-        with gzip.open(chunk_path, "rt", encoding="utf-8") as gz:
-            header_line = gz.readline()
-            if not header_line:
-                raise RuntimeError(f"Empty sync chunk: {rel_path}")
-            header = json.loads(header_line)
-            if header.get("format") != SYNC_FORMAT or int(header.get("seq", -1)) != int(entry["seq"]):
-                raise RuntimeError(f"Invalid header in sync chunk: {rel_path}")
-            for line in gz:
-                line = line.strip()
-                if not line:
-                    continue
-                batch.append(json.loads(line))
-                if len(batch) >= APPLY_BATCH_SIZE:
-                    flush_batch(batch)
-                    batch = []
-            flush_batch(batch)
-
+    now = _now_iso()
+    active_chunk_rel: str | None = None
+    active_chunk_path: Path | None = None
+    try:
+        # Apply every planned chunk, tombstone sweep, search_fts rebuild, and
+        # applied_seq update inside one SQLite transaction so concurrent app
+        # readers and mid-pull crashes never observe a torn database state.
         with db.transaction() as conn:
-            if is_snapshot:
-                placeholders = ",".join("?" for _ in PHOTO_SOURCE_KINDS)
-                missing_ids = [
-                    str(row[0])
-                    for row in conn.execute(
-                        f"SELECT id FROM assets WHERE source_kind IN ({placeholders}) AND is_available=1",
-                        PHOTO_SOURCE_KINDS,
+            for entry in chunks:
+                rel_path = str(entry["path"])
+                chunk_path = target_dir / rel_path
+                active_chunk_rel = rel_path
+                active_chunk_path = chunk_path
+                is_snapshot = rel_path.startswith("snapshots/")
+                seen_snapshot_ids: set[str] = set()
+                touched_delta_ids: set[str] = set()
+
+                with gzip.open(chunk_path, "rt", encoding="utf-8") as gz:
+                    header_line = gz.readline()
+                    if not header_line:
+                        raise RuntimeError(f"Empty sync chunk: {rel_path}")
+                    header = json.loads(header_line)
+                    if header.get("format") != SYNC_FORMAT or int(header.get("seq", -1)) != int(entry["seq"]):
+                        raise RuntimeError(f"Invalid header in sync chunk: {rel_path}")
+                    for line in gz:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        rec = json.loads(line)
+                        rec_type = rec.get("type")
+                        if rec_type == "asset":
+                            aid = _apply_asset_record(conn, rec)
+                            applied_upserts += 1
+                            if is_snapshot:
+                                seen_snapshot_ids.add(aid)
+                            else:
+                                touched_delta_ids.add(aid)
+                        elif rec_type == "tombstone":
+                            aid = str(rec["asset_id"])
+                            conn.execute("UPDATE assets SET is_available=0 WHERE id=?", (aid,))
+                            conn.execute("DELETE FROM search_fts WHERE asset_id=?", (aid,))
+                            applied_tombstones += 1
+                            touched_delta_ids.add(aid)
+
+                if is_snapshot:
+                    placeholders = ",".join("?" for _ in PHOTO_SOURCE_KINDS)
+                    missing_ids = [
+                        str(row[0])
+                        for row in conn.execute(
+                            f"SELECT id FROM assets WHERE source_kind IN ({placeholders}) AND is_available=1",
+                            PHOTO_SOURCE_KINDS,
+                        )
+                        if str(row[0]) not in seen_snapshot_ids
+                    ]
+                    if missing_ids:
+                        conn.executemany(
+                            "UPDATE assets SET is_available=0 WHERE id=?",
+                            [(aid,) for aid in missing_ids],
+                        )
+                    conn.execute("DELETE FROM search_fts")
+                    conn.execute(
+                        """
+                        INSERT INTO search_fts(asset_id, search_text)
+                        SELECT d.asset_id, d.search_text
+                        FROM search_docs d
+                        JOIN assets a ON a.id = d.asset_id
+                        WHERE a.is_available = 1
+                        """
                     )
-                    if str(row[0]) not in seen_snapshot_ids
-                ]
-                if missing_ids:
-                    conn.executemany(
-                        "UPDATE assets SET is_available=0 WHERE id=?",
-                        [(aid,) for aid in missing_ids],
+                elif touched_delta_ids:
+                    for aid in sorted(touched_delta_ids):
+                        conn.execute("DELETE FROM search_fts WHERE asset_id=?", (aid,))
+                    placeholders = ",".join("?" for _ in touched_delta_ids)
+                    conn.execute(
+                        f"""
+                        INSERT INTO search_fts(asset_id, search_text)
+                        SELECT d.asset_id, d.search_text
+                        FROM search_docs d
+                        JOIN assets a ON a.id = d.asset_id
+                        WHERE a.is_available = 1 AND d.asset_id IN ({placeholders})
+                        """,
+                        tuple(sorted(touched_delta_ids)),
                     )
-                conn.execute("DELETE FROM search_fts")
+
+            state_pairs = [
+                ("sync_role", "reader"),
+                ("writer_id", writer_id),
+                ("applied_seq", str(latest_seq)),
+                ("last_pulled_at", now),
+            ]
+            if not resolve_photos:
+                state_pairs.append(("last_resolve_error", ""))
+            for key, value in state_pairs:
                 conn.execute(
                     """
-                    INSERT INTO search_fts(asset_id, search_text)
-                    SELECT d.asset_id, d.search_text
-                    FROM search_docs d
-                    JOIN assets a ON a.id = d.asset_id
-                    WHERE a.is_available = 1
-                    """
-                )
-            elif touched_delta_ids:
-                for aid in sorted(touched_delta_ids):
-                    conn.execute("DELETE FROM search_fts WHERE asset_id=?", (aid,))
-                placeholders = ",".join("?" for _ in touched_delta_ids)
-                conn.execute(
-                    f"""
-                    INSERT INTO search_fts(asset_id, search_text)
-                    SELECT d.asset_id, d.search_text
-                    FROM search_docs d
-                    JOIN assets a ON a.id = d.asset_id
-                    WHERE a.is_available = 1 AND d.asset_id IN ({placeholders})
+                    INSERT INTO sync_state(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
                     """,
-                    tuple(sorted(touched_delta_ids)),
+                    (key, value),
                 )
+    except OSError as exc:
+        if _is_edeadlk(exc) and active_chunk_path is not None and active_chunk_rel is not None:
+            _request_icloud_download(active_chunk_path)
+            return {
+                "status": "waiting_for_icloud_download",
+                "sync_dir": str(target_dir),
+                "missing_or_incomplete": [active_chunk_rel],
+            }
+        raise
 
     resolve_stats = (
         _resolve_reader_local_identifiers(db, resolver=resolver) if resolve_photos else None
     )
-    resolve_error = str((resolve_stats or {}).get("error") or "")
-    now = _now_iso()
-    with db.transaction() as conn:
-        for key, value in (
-            ("sync_role", "reader"),
-            ("writer_id", writer_id),
-            ("applied_seq", str(latest_seq)),
-            ("last_pulled_at", now),
-            ("last_resolve_error", resolve_error),
-        ):
-            conn.execute(
-                """
-                INSERT INTO sync_state(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                """,
-                (key, value),
-            )
+    if resolve_photos:
+        resolve_error = str((resolve_stats or {}).get("error") or "")
+        db.set_sync_state("last_resolve_error", resolve_error)
 
     return {
         "status": "pulled",
