@@ -23,48 +23,48 @@ struct ThemeSwatch: Identifiable {
     // real palettes in `ThemeStore.palettes`. Keep the two tables in sync when a
     // theme's identity changes.
     static let all: [ThemeSwatch] = [
-        ThemeSwatch(themeID: .slate, name: "Slate", desc: "Cool slate blue — focused developer theme",
-                    bg: Color(lightHex: 0xFFFFFF, darkHex: 0x0F1218),
-                    sidebar: Color(lightHex: 0xEEF0F3, darkHex: 0x0B0D12),
-                    title: Color(lightHex: 0x1F2328, darkHex: 0xC9CCD1),
-                    sub: Color(lightHex: 0x8A929E, darkHex: 0x6A707C),
-                    pill: Color(lightHex: 0xDDE6FB, darkHex: 0x29303D),
-                    pillBorder: Color(lightHex: 0xBBD0F5, darkHex: 0x3A4557)),
-        ThemeSwatch(themeID: .nous, name: "Nous", desc: "Glass neutrals with Nous blue accents",
-                    bg: Color(lightHex: 0xEEF3FF, darkHex: 0x1E3A8A),
-                    sidebar: Color(lightHex: 0xE0E9FB, darkHex: 0x1B347D),
-                    title: Color(lightHex: 0x1F2328, darkHex: 0xF0E6D2),
-                    sub: Color(lightHex: 0x8A929E, darkHex: 0xA9C0F5),
-                    pill: Color(lightHex: 0xDCE7FE, darkHex: 0x2E52B8),
-                    pillBorder: Color(lightHex: 0xBBD0F5, darkHex: 0x3C63C9)),
-        ThemeSwatch(themeID: .midnight, name: "Midnight", desc: "Deep blue-violet with cool accents",
-                    bg: Color(lightHex: 0xFFFFFF, darkHex: 0x14142A),
-                    sidebar: Color(lightHex: 0xF0EEF7, darkHex: 0x0F0F22),
-                    title: Color(lightHex: 0x1F2328, darkHex: 0xCFC6E8),
-                    sub: Color(lightHex: 0x8A929E, darkHex: 0x8E86B8),
-                    pill: Color(lightHex: 0xE7E2F7, darkHex: 0x241F45),
-                    pillBorder: Color(lightHex: 0xCFC6E8, darkHex: 0x3A3568)),
-        ThemeSwatch(themeID: .ember, name: "Ember", desc: "Warm crimson and bronze — forge vibes",
-                    bg: Color(lightHex: 0xFBF2EE, darkHex: 0x2A1410),
-                    sidebar: Color(lightHex: 0xF3E6DE, darkHex: 0x22100C),
-                    title: Color(lightHex: 0x1F2328, darkHex: 0xE8C6A0),
-                    sub: Color(lightHex: 0x8A929E, darkHex: 0xB08968),
-                    pill: Color(lightHex: 0xFBE6D6, darkHex: 0x3D1E14),
-                    pillBorder: Color(lightHex: 0xE8C6A0, darkHex: 0x522A1C)),
-        ThemeSwatch(themeID: .mono, name: "Mono", desc: "Clean grayscale — minimal and focused",
-                    bg: Color(lightHex: 0xFFFFFF, darkHex: 0x0E0E0E),
-                    sidebar: Color(lightHex: 0xF0F0F0, darkHex: 0x0A0A0A),
-                    title: Color(lightHex: 0x1F2328, darkHex: 0xE0E0E0),
-                    sub: Color(lightHex: 0x8A929E, darkHex: 0x808080),
-                    pill: Color(lightHex: 0xEDEDED, darkHex: 0x1E1E1E),
-                    pillBorder: Color(lightHex: 0xD8D8D8, darkHex: 0x2E2E2E)),
-        ThemeSwatch(themeID: .cyberpunk, name: "Cyberpunk", desc: "Neon green on black — matrix terminal",
-                    bg: Color(lightHex: 0xF1FBF3, darkHex: 0x081008),
-                    sidebar: Color(lightHex: 0xE4F5E8, darkHex: 0x040A04),
-                    title: Color(lightHex: 0x1F2328, darkHex: 0x5BE85B),
-                    sub: Color(lightHex: 0x8A929E, darkHex: 0x3A9D3A),
-                    pill: Color(lightHex: 0xDDF7DF, darkHex: 0x0E2810),
-                    pillBorder: Color(lightHex: 0x9BE0A0, darkHex: 0x1E5020))
+        ThemeSwatch(themeID: .slate, name: "Slate", desc: "Neutral darkroom slate with Optical Cobalt accent",
+                    bg: Color(lightHex: 0xFAFAFB, darkHex: 0x111318),
+                    sidebar: Color(lightHex: 0xF1F3F6, darkHex: 0x1A1E26),
+                    title: Color(lightHex: 0x181B20, darkHex: 0xE6EAF0),
+                    sub: Color(lightHex: 0x525B66, darkHex: 0x9AA3B0),
+                    pill: Color(lightHex: 0xDDE7FB, darkHex: 0x243356),
+                    pillBorder: Color(lightHex: 0x2457C5, darkHex: 0x6B9BFF)),
+        ThemeSwatch(themeID: .nous, name: "Nous", desc: "Cool gallery neutrals with deep sapphire accents",
+                    bg: Color(lightHex: 0xFAFBFD, darkHex: 0x0E1420),
+                    sidebar: Color(lightHex: 0xEFF3FA, darkHex: 0x161E2E),
+                    title: Color(lightHex: 0x181B20, darkHex: 0xE6EAF0),
+                    sub: Color(lightHex: 0x525B66, darkHex: 0x9AA3B0),
+                    pill: Color(lightHex: 0xDCE7FE, darkHex: 0x1E2E52),
+                    pillBorder: Color(lightHex: 0x2057C9, darkHex: 0x699BF7)),
+        ThemeSwatch(themeID: .midnight, name: "Midnight", desc: "Deep blue-violet with cool indigo accents",
+                    bg: Color(lightHex: 0xFBFBFD, darkHex: 0x12122A),
+                    sidebar: Color(lightHex: 0xF2F0FA, darkHex: 0x1B1B38),
+                    title: Color(lightHex: 0x181B20, darkHex: 0xE6EAF0),
+                    sub: Color(lightHex: 0x525B66, darkHex: 0x9AA3B0),
+                    pill: Color(lightHex: 0xE7E2F7, darkHex: 0x2A2552),
+                    pillBorder: Color(lightHex: 0x5748BF, darkHex: 0xA498F7)),
+        ThemeSwatch(themeID: .ember, name: "Ember", desc: "Warm archival paper and bronze accents",
+                    bg: Color(lightHex: 0xFFFBF8, darkHex: 0x1E1210),
+                    sidebar: Color(lightHex: 0xF6ECE5, darkHex: 0x2A1B16),
+                    title: Color(lightHex: 0x181B20, darkHex: 0xE6EAF0),
+                    sub: Color(lightHex: 0x525B66, darkHex: 0x9AA3B0),
+                    pill: Color(lightHex: 0xF9E3D3, darkHex: 0x3E2318),
+                    pillBorder: Color(lightHex: 0xA33F1B, darkHex: 0xF08B54)),
+        ThemeSwatch(themeID: .mono, name: "Mono", desc: "Pure grayscale for distraction-free color grading",
+                    bg: Color(lightHex: 0xFAFAFA, darkHex: 0x111111),
+                    sidebar: Color(lightHex: 0xF0F0F0, darkHex: 0x1A1A1A),
+                    title: Color(lightHex: 0x181B20, darkHex: 0xE6EAF0),
+                    sub: Color(lightHex: 0x525B66, darkHex: 0x9AA3B0),
+                    pill: Color(lightHex: 0xE8E8E8, darkHex: 0x252525),
+                    pillBorder: Color(lightHex: 0x454950, darkHex: 0xB8BEC7)),
+        ThemeSwatch(themeID: .cyberpunk, name: "Cyberpunk", desc: "High-contrast forest terminal with emerald accent",
+                    bg: Color(lightHex: 0xF9FCF9, darkHex: 0x060A06),
+                    sidebar: Color(lightHex: 0xEEF6EF, darkHex: 0x0E160E),
+                    title: Color(lightHex: 0x181B20, darkHex: 0xE6EAF0),
+                    sub: Color(lightHex: 0x525B66, darkHex: 0x9AA3B0),
+                    pill: Color(lightHex: 0xD9F2DB, darkHex: 0x112B14),
+                    pillBorder: Color(lightHex: 0x147514, darkHex: 0x56E856))
     ]
 }
 
@@ -73,33 +73,26 @@ struct ThemeSwatch: Identifiable {
 struct ThemePicker: View {
     @Bindable var ui: UIState
     @Environment(ThemeStore.self) private var theme
-    @State private var search = ""
+    @Environment(\.effectiveReduceMotion) private var reduceMotion
 
-    // Adaptive: fits as many ~180pt-min columns as the width allows, dropping to
-    // 2 or 1 columns automatically when the modal is narrow.
     private let columns = [GridItem(.adaptive(minimum: 180), spacing: 12)]
 
-    private var filtered: [ThemeSwatch] {
-        search.isEmpty ? ThemeSwatch.all
-            : ThemeSwatch.all.filter { $0.name.localizedCaseInsensitiveContains(search) }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.theme).font(Typography.label).foregroundStyle(theme.textPrimary)
-                    Text(L10n.themePickerHelp)
+                    Text("Follows macOS appearance by default, or preview Light and Dark directly.")
                         .font(Typography.footnote).foregroundStyle(theme.textSecondary)
                 }
                 Spacer()
                 modePicker
             }
 
-            searchField
-
+            // Removed unnecessary "Search themes…" field above just 6 palettes
+            // (`settings.md › Best practices` & `SKILL.md › Remove one accessory`).
             LazyVGrid(columns: columns, spacing: 12) {
-                ForEach(filtered) { card($0) }
+                ForEach(ThemeSwatch.all) { card($0) }
             }
         }
     }
@@ -108,7 +101,7 @@ struct ThemePicker: View {
         HStack(spacing: 2) {
             ForEach(AppearanceMode.allCases) { m in
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { ui.mode = m }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { ui.mode = m }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: m.icon).font(Typography.iconTiny)
@@ -123,37 +116,31 @@ struct ThemePicker: View {
                     )
                     .contentShape(RoundedRectangle(cornerRadius: Radius.control))
                 }
-                .buttonStyle(HoverButtonStyle(horizontalPadding: 0, verticalPadding: 0))
-                .focusEffectDisabled()
-                .pointerStyle(.link)
+                .buttonStyle(.plain)
             }
         }
         .padding(3)
-        .background(RoundedRectangle(cornerRadius: Radius.field).fill(theme.textSecondary.opacity(0.12)))
-    }
-
-    private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").font(Typography.iconSmall).foregroundStyle(theme.textSecondary)
-            TextField(L10n.searchThemes, text: $search)
-                .textFieldStyle(.plain)
-                .font(Typography.body)
-                .foregroundStyle(theme.textPrimary)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: Radius.field).fill(theme.textSecondary.opacity(0.06)))
-        .themedBorder(Radius.field)
+        .background(RoundedRectangle(cornerRadius: Radius.field).fill(theme.textSecondary.opacity(0.14)))
     }
 
     private func card(_ s: ThemeSwatch) -> some View {
         let isSelected = theme.id == s.themeID
         return Button {
-            withAnimation(.easeInOut(duration: 0.2)) { theme.id = s.themeID }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { theme.id = s.themeID }
         } label: {
             VStack(alignment: .leading, spacing: 10) {
                 preview(s)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(s.name).font(Typography.heading).foregroundStyle(theme.textPrimary)
+                    HStack {
+                        Text(s.name).font(Typography.heading).foregroundStyle(theme.textPrimary)
+                        Spacer()
+                        if isSelected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(theme.accent)
+                                .accessibilityHidden(true)
+                        }
+                    }
                     Text(s.desc).font(Typography.caption).foregroundStyle(theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -162,14 +149,12 @@ struct ThemePicker: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: Radius.content)
-                    .fill(isSelected ? theme.accent.opacity(0.07) : theme.textSecondary.opacity(0.04))
+                    .fill(isSelected ? theme.selectionFill : theme.background.opacity(0.65))
             )
             .themedBorder(Radius.content, color: isSelected ? theme.accent : theme.border, width: isSelected ? 2 : 1)
             .contentShape(RoundedRectangle(cornerRadius: Radius.content))
         }
-        .buttonStyle(HoverButtonStyle(horizontalPadding: 0, verticalPadding: 0, cornerRadius: Radius.content))
-        .focusEffectDisabled()
-        .pointerStyle(.link)
+        .buttonStyle(.plain)
         // One VoiceOver element per card: name + selected state, not the mockup.
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(s.name)

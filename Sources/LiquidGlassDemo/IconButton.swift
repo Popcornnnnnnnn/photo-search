@@ -24,8 +24,6 @@ struct IconButton: View {
                 .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         }
         .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .pointerStyle(.link)
         .help(tooltip)
         .accessibilityLabel(tooltip)
         .onHover { hovering = $0 }

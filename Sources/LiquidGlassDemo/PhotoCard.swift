@@ -2,13 +2,12 @@ import SwiftUI
 
 struct PhotoCard: View {
     @Environment(ThemeStore.self) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.effectiveReduceMotion) private var reduceMotion
     let photo: IndexedPhoto
     let selected: Bool
     let contentMode: ContentMode
 
     @State private var hovering = false
-    @State private var previewing = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -21,16 +20,19 @@ struct PhotoCard: View {
                     animatesContentMode: true
                 )
                 .frame(width: proxy.size.width, height: proxy.size.height)
-                .scaleEffect(previewing && !reduceMotion ? 1.055 : 1)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.38), value: previewing)
+                .scaleEffect(hovering && !reduceMotion ? 1.02 : 1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: hovering)
 
+                // Photography-first framing: keep >65% of the image unobstructed;
+                // anchor metadata cleanly in a compact bottom scrim that never
+                // vanishes on hover (`accessibility.md › Cognitive`).
                 ZStack {
                     LinearGradient(
                         stops: [
-                            .init(color: .black.opacity(0.55), location: 0),
-                            .init(color: .clear, location: 0.30),
-                            .init(color: .clear, location: 0.47),
-                            .init(color: .black.opacity(0.82), location: 1)
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .clear, location: 0.60),
+                            .init(color: .black.opacity(0.45), location: 0.80),
+                            .init(color: .black.opacity(0.74), location: 1.0)
                         ],
                         startPoint: .top,
                         endPoint: .bottom
@@ -38,79 +40,82 @@ struct PhotoCard: View {
 
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(alignment: .top, spacing: Layout.photoCardTextSpacing) {
-                            Text(verbatim: photo.displayAssetType)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 4)
-                                .background(.black.opacity(0.48), in: .rect(cornerRadius: 6))
+                            // Omit redundant "Photo" tag on regular photos; keep non-photo types clear.
+                            if photo.assetType != "photo" {
+                                Text(verbatim: photo.displayAssetType)
+                                    .font(Typography.footnote.weight(.medium))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(.black.opacity(0.58), in: Capsule())
+                            }
                             Spacer(minLength: 0)
-                            if let date = photo.cardDate {
-                                Text(verbatim: date)
-                                    .shadow(color: .black.opacity(0.65), radius: 2, y: 1)
+                            if photo.isVideo, let duration = photo.displayDuration {
+                                Label(duration, systemImage: "play.fill")
+                                    .font(.caption.monospacedDigit().weight(.medium))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(.black.opacity(0.62), in: Capsule())
                             }
                         }
-                        .font(Typography.footnote)
-                        .lineLimit(1)
 
                         Spacer(minLength: 0)
 
                         if let evidence = photo.matchEvidence, !evidence.label.isEmpty {
                             Text(evidence.label)
-                                .font(Typography.footnote)
+                                .font(Typography.footnote.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.9))
                                 .lineLimit(1)
-                                .padding(.bottom, 4)
+                                .padding(.bottom, 2)
                         }
-                        Text(verbatim: photo.cardTitle)
-                            .font(Typography.label)
-                            .lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.trailing, photo.isVideo ? 60 : 0)
-                            .shadow(color: .black.opacity(0.7), radius: 3, y: 1)
-                    }
-                    .overlay(alignment: .bottomTrailing) {
-                        if photo.isVideo {
-                            Label(photo.displayDuration ?? "", systemImage: "play.fill")
-                                .font(.caption.monospacedDigit())
-                                .padding(5)
-                                .background(.black.opacity(0.65), in: .rect(cornerRadius: 5))
+                        HStack(alignment: .lastTextBaseline, spacing: 8) {
+                            Text(verbatim: photo.cardTitle)
+                                .font(Typography.label)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
+                            if let date = photo.cardDate {
+                                Text(verbatim: date)
+                                    .font(Typography.footnote)
+                                    .foregroundStyle(.white.opacity(0.88))
+                                    .fixedSize()
+                                    .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
+                            }
                         }
                     }
                     .padding(Layout.photoCardInset)
                     .foregroundStyle(.white)
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
-                .opacity(previewing ? 0 : 1)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: previewing)
                 .allowsHitTesting(false)
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .clipped()
         }
         .frame(height: Layout.photoPreviewHeight)
-        .background(theme.textPrimary.opacity(0.035))
+        .background(theme.panel)
         .clipShape(.rect(cornerRadius: Radius.content))
         .themedBorder(
             Radius.content,
-            color: selected ? theme.accent : (hovering ? theme.accent.opacity(0.45) : nil),
-            width: selected ? 1.5 : Layout.hairline
+            color: selected ? theme.accent : (hovering ? theme.accent.opacity(0.55) : theme.border.opacity(0.75)),
+            width: selected ? 2 : Layout.hairline
         )
-        .shadow(color: .black.opacity(selected ? 0.10 : 0.035), radius: selected ? 6 : 2, y: 2)
+        .shadow(color: .black.opacity(selected ? 0.14 : 0.05), radius: selected ? 8 : 3, y: 2)
         .contentShape(.rect(cornerRadius: Radius.content))
-        .pointerStyle(.link)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(photo.cardTitle), \(photo.displayAssetType)\(photo.cardDate.map { ", \($0)" } ?? "")\(photo.matchEvidence.map { ", \($0.label)" } ?? "")")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hovering = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovering)
-        .task(id: hovering) {
-            guard hovering else {
-                previewing = false
-                return
-            }
-            try? await Task.sleep(for: .milliseconds(100))
-            guard !Task.isCancelled else { return }
-            previewing = true
-        }
     }
+}
+
+private enum PhotoCardDateFormatters {
+    nonisolated(unsafe) static let iso: ISO8601DateFormatter = ISO8601DateFormatter()
+    nonisolated(unsafe) static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions.insert(.withFractionalSeconds)
+        return f
+    }()
 }
 
 private extension IndexedPhoto {
@@ -132,11 +137,8 @@ private extension IndexedPhoto {
 
     var cardDate: String? {
         guard let capturedAt else { return nil }
-        let formatter = ISO8601DateFormatter()
-        if let date = formatter.date(from: capturedAt) {
-            return date.formatted(date: .abbreviated, time: .omitted)
-        }
-        formatter.formatOptions.insert(.withFractionalSeconds)
-        return formatter.date(from: capturedAt)?.formatted(date: .abbreviated, time: .omitted)
+        let date = PhotoCardDateFormatters.iso.date(from: capturedAt)
+            ?? PhotoCardDateFormatters.isoFractional.date(from: capturedAt)
+        return date?.formatted(date: .abbreviated, time: .omitted)
     }
 }

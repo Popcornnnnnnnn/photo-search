@@ -86,7 +86,8 @@ struct SettingsModal: View {
             .modifier(SettingsGlassSurface())
             .clipShape(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
             .themedBorder(Radius.panel)
-            .shadow(color: .black.opacity(0.34), radius: 30, y: 14)
+            .shadow(color: .black.opacity(0.30), radius: 30, y: 14)
+            .accessibilityAddTraits(.isModal)
             .overlay(alignment: .topTrailing) {
                 IconButton(systemName: "xmark", tooltip: "Close") { close() }
                     .padding(12)
@@ -127,50 +128,35 @@ struct SettingsModal: View {
     }
 
     private func navRow(_ item: SettingsSection) -> some View {
-        Button {
+        let selected = ui.settingsSection == item
+        let hovering = hoveredSection == item
+        return Button {
             ui.settingsSection = item
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: item.icon).font(Typography.icon).frame(width: 18)
-                Text(item.title).font(Typography.body)
+                Image(systemName: item.icon)
+                    .font(Typography.icon)
+                    .foregroundStyle(selected ? theme.accent : theme.textSecondary)
+                    .frame(width: 18)
+                Text(item.title)
+                    .font(selected ? Typography.body.weight(.medium) : Typography.body)
+                    .foregroundStyle(selected || hovering ? theme.textPrimary : theme.textSecondary)
                 Spacer()
             }
-            .foregroundStyle(
-                ui.settingsSection == item || hoveredSection == item
-                    ? theme.textPrimary
-                    : theme.textSecondary
-            )
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background {
-                settingsRowBackground(
-                    selected: ui.settingsSection == item,
-                    hovering: hoveredSection == item
-                )
+                // `liquid-glass.md › Where the material belongs`: nav rows inside
+                // an opaque settings panel use semantic fills, never `.clear` glass.
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
+                    .fill(selected ? theme.selectionFill : (hovering ? theme.hoverFill : .clear))
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(HoverButtonStyle(horizontalPadding: 0, verticalPadding: 0, cornerRadius: Radius.row))
-        .focusEffectDisabled()
-        .pointerStyle(.link)
-        .onHover { hovering in hoveredSection = hovering ? item : nil }
-        .animation(.easeOut(duration: 0.14), value: hoveredSection)
+        .buttonStyle(.plain)
+        .onHover { isHovering in hoveredSection = isHovering ? item : nil }
         .accessibilityLabel(item.title)
-        .accessibilityAddTraits(ui.settingsSection == item ? .isSelected : [])
-    }
-
-    @ViewBuilder
-    private func settingsRowBackground(selected: Bool, hovering: Bool) -> some View {
-        if selected || hovering {
-            if #available(macOS 26, *) {
-                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
-                    .fill(theme.panel.opacity(selected ? 0.18 : 0.10))
-                    .glassEffect(.clear.interactive(), in: .rect(cornerRadius: Radius.row))
-            } else {
-                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
-                    .fill(selected ? theme.selectionFill : theme.hoverFill)
-            }
-        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: Content
@@ -599,27 +585,10 @@ struct SettingsModal: View {
     }
 
     private var appearanceSection: some View {
-        Group {
-            ThemePicker(ui: ui)
-            rowDivider
-
-            settingRow("Card Opacity",
-                       "Fade just the glass card panel; the content stays readable.") {
-                SliderControl(value: $model.cardOpacity,
-                              range: OpacityControl.card.range,
-                              percent: OpacityControl.card.percent(model.cardOpacity),
-                              label: "Card Opacity")
-            }
-            rowDivider
-
-            settingRow("Card Blur",
-                       "Frost intensity of the glass backdrop behind the card.") {
-                SliderControl(value: $model.blur,
-                              range: TransparencyModel.blurRange,
-                              percent: model.blurPercent,
-                              label: "Card Blur")
-            }
-        }
+        // Removed dead template controls (`Card Opacity` / `Card Blur` sliders from
+        // the original `HeroCard` demo) per `settings.md › Best practices`:
+        // "Minimize the number of settings you offer."
+        ThemePicker(ui: ui)
     }
 
     private var modelsSection: some View {
@@ -686,6 +655,102 @@ struct SettingsModal: View {
             }
             chatGPTSection
                 .task { await chatGPT.load(profile: providers.configuration.providers.first { $0.kind == .chatgpt }) }
+            overnightIndexingSection
+        }
+    }
+
+    private var overnightIndexingSection: some View {
+        let schedule = providers.configuration.resolvedIndexingSchedule
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "moon.stars")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 30, height: 30)
+                    .background(theme.selectionFill, in: RoundedRectangle(cornerRadius: Radius.field))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Overnight Idle Indexing")
+                        .font(Typography.label)
+                        .foregroundStyle(theme.textPrimary)
+                    Text("Keeps the local 27B model unloaded during daytime work and unloads it automatically when done or when you return.")
+                        .font(Typography.footnote)
+                        .foregroundStyle(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { schedule.overnightOnly },
+                    set: { enabled in updateSchedule { $0.overnightOnly = enabled } }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(theme.accent)
+                .controlSize(.small)
+            }
+
+            if schedule.overnightOnly {
+                Divider().overlay(theme.divider)
+
+                HStack(spacing: 12) {
+                    Text("Active window")
+                        .font(Typography.body)
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer()
+                    Picker("Start", selection: Binding(
+                        get: { schedule.startHour },
+                        set: { hour in updateSchedule { $0.startHour = hour } }
+                    )) {
+                        ForEach(0..<24, id: \.self) { hour in
+                            Text(String(format: "%02d:00", hour)).tag(hour)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 84)
+                    Text("to")
+                        .font(Typography.footnote)
+                        .foregroundStyle(theme.textSecondary)
+                    Picker("End", selection: Binding(
+                        get: { schedule.endHour },
+                        set: { hour in updateSchedule { $0.endHour = hour } }
+                    )) {
+                        ForEach(0..<24, id: \.self) { hour in
+                            Text(String(format: "%02d:00", hour)).tag(hour)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 84)
+                }
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Require AC power")
+                            .font(Typography.body)
+                            .foregroundStyle(theme.textPrimary)
+                        Text("Wait until your Mac is plugged in and idle for at least \(schedule.minIdleSeconds / 60) minutes.")
+                            .font(Typography.footnote)
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { schedule.requireACPower },
+                        set: { required in updateSchedule { $0.requireACPower = required } }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(14)
+        .background(theme.background.opacity(0.32), in: RoundedRectangle(cornerRadius: Radius.content))
+        .themedBorder(Radius.content)
+    }
+
+    private func updateSchedule(_ mutate: (inout IndexingSchedule) -> Void) {
+        do {
+            try providers.updateIndexingSchedule(mutate)
+        } catch {
+            errors.present(title: "Overnight Indexing", message: error.localizedDescription)
         }
     }
 
@@ -800,9 +865,11 @@ struct SettingsModal: View {
                     providers.beginEditingProvider(provider)
                 } label: {
                     Image(systemName: "slider.horizontal.3")
+                        .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.borderless)
                 .help("Edit \(provider.name)")
+                .accessibilityLabel("Edit \(provider.name)")
             }
         }
         .padding(.horizontal, 12)
@@ -843,7 +910,7 @@ struct SettingsModal: View {
             editorField("Model", placeholder: "vision-model", keyPath: \.model)
 
             if providers.draftProvider?.id == ModelProviderProfile.localQwen27B.id {
-                Text("Load Qwen 27B in LM Studio and start its local server on port 1234. This provider runs on this Mac without Tailscale or an SSH bridge.")
+                Text("Runs locally on this Mac on port 1234 via LM Studio or headless llama-server, with no Tailscale or remote tunnel required.")
                     .font(Typography.footnote)
                     .foregroundStyle(theme.textSecondary)
             }
@@ -888,7 +955,7 @@ struct SettingsModal: View {
                 Button("Cancel") { providers.cancelEditing() }
                 Button(providers.isAddingProvider ? "Add Provider" : "Save") { saveDraftProvider() }
                     .buttonStyle(.borderedProminent)
-                    .tint(theme.accent)
+                    .tint(theme.accentFill)
             }
         }
         .padding(24)
@@ -1055,6 +1122,7 @@ struct SliderControl: View {
                 .tint(theme.accent)
             Text("\(percent)%")
                 .font(Typography.control)
+                .monospacedDigit()
                 .foregroundStyle(theme.textSecondary)
                 .frame(width: 42, alignment: .trailing)
         }

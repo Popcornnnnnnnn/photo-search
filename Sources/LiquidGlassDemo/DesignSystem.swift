@@ -27,16 +27,16 @@ enum Layout {
     // User-resizable sidebar bounds and the drag handle straddling each column divider.
     static let sidebarMinWidth: CGFloat = 180
     static let sidebarMaxWidth: CGFloat = 420
-    static let resizeHandleWidth: CGFloat = 26   // full-height fold gutter and resize hit area
+    static let resizeHandleWidth: CGFloat = 10   // slim resize hit area that won't overlap inspector controls
 
     // Titlebar accessory hosting (see HeaderAccessory / ContentView.configure).
     static let accessoryHeight: CGFloat = 28
     static let leadingAccessoryWidth: CGFloat = 44
     static let trailingAccessoryWidth: CGFloat = 84
 
-    // Chrome icon button (IconButton).
-    static let iconButtonWidth: CGFloat = 26
-    static let iconButtonHeight: CGFloat = 24
+    // Chrome icon button (IconButton) — macOS HIG default 28x28pt target.
+    static let iconButtonWidth: CGFloat = 28
+    static let iconButtonHeight: CGFloat = 28
 
     // Library toolbar instruments (search field, filters, view controls) share
     // one height. The macOS 26 glass toolbar is 38pt tall, so 30 keeps a native
@@ -91,8 +91,12 @@ enum Prefs {
 extension EnvironmentValues {
     /// In-app accessibility overrides, pushed from `ContentView`. Defaults are
     /// off so previews and secondary windows don't need to inject anything.
+    @Entry var reduceMotionOverride = false
     @Entry var reduceTransparencyOverride = false
     @Entry var increaseContrastOverride = false
+
+    var effectiveReduceMotion: Bool { accessibilityReduceMotion || reduceMotionOverride }
+    var effectiveReduceTransparency: Bool { accessibilityReduceTransparency || reduceTransparencyOverride }
 }
 
 /// Strokes a continuous rounded-rectangle border. Implemented as a `ViewModifier`

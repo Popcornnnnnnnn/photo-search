@@ -72,8 +72,12 @@ enum PhotoConnectionService {
             )
         }
         let configuration = ModelProviderSettings.loadConfiguration()
-        let provider = configuration.effectiveProvider(worker: PhotoWorkerStatus.snapshot()) ?? .qwen4090
-        return try await check(index: { await PhotoSearchDatabase.isAvailable() }, isReader: false,
+        let worker = PhotoWorkerStatus.snapshot()
+        let provider = configuration.effectiveProvider(worker: worker) ?? .localQwen27B
+        // On-demand local 27B models are intentionally kept unloaded outside overnight idle
+        // windows and whenever the queue is caught up; don't flash a false "paused" banner.
+        let skipModelProbe = provider.isOnDemandLocalModel && worker?.activity != .paused
+        return try await check(index: { await PhotoSearchDatabase.isAvailable() }, isReader: skipModelProbe,
                                provider: provider, session: .shared)
     }
 

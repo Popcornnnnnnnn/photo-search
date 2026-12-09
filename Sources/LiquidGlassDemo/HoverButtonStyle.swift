@@ -50,7 +50,6 @@ private struct HoverButtonSurface: ViewModifier {
             }
             .contentShape(shape)
             .opacity(isEnabled ? 1 : 0.45)
-            .pointerStyle(isEnabled ? .link : .default)
             .onHover { hovering = $0 }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: pressed)

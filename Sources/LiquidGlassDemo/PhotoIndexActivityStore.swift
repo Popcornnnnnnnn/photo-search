@@ -82,6 +82,7 @@ enum PhotoWorkerStatus {
             case "importing": "Updating changed previews"
             case "checking_model": "Checking the model connection"
             case "loading_model": String(localized: "Loading the local model", bundle: .module)
+            case "scheduled_overnight": "Scheduled for overnight idle indexing"
             case "indexing": "Reading photos and videos"
             case "embedding": "Building the visual index"
             case "complete": "Everything is indexed"

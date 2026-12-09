@@ -9,18 +9,15 @@ struct PhotoSidebar: View {
     let onRandomBrowse: () -> Void
     let onReview: () -> Void
 
-    @State private var randomHovering = false
-    @State private var settingsHovering = false
-
     var body: some View {
         @Bindable var store = store
         VStack(alignment: .leading, spacing: 2) {
-            Text("LIBRARY")
-                .font(Typography.footnote)
+            Text("Library")
+                .font(Typography.footnote.weight(.semibold))
                 .foregroundStyle(theme.textSecondary)
                 .padding(.horizontal, 10)
-                .padding(.top, 14)
-                .padding(.bottom, 7)
+                .padding(.top, 8)
+                .padding(.bottom, 5)
 
             ForEach(PhotoSection.allCases) { section in
                 PhotoSidebarRow(
@@ -32,80 +29,41 @@ struct PhotoSidebar: View {
                 }
             }
 
-            Spacer()
-
-            Button(action: onRandomBrowse) {
-                HStack(spacing: 9) {
-                    Image(systemName: "shuffle")
-                        .frame(width: 17)
-                    Text("Browse randomly")
-                    Spacer()
-                }
-                .font(Typography.body)
-                .foregroundStyle(randomHovering ? theme.textPrimary : theme.textSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
-                        .fill(randomHovering ? theme.hoverFill : .clear)
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .pointerStyle(.link)
-            .help("Show a random photo")
-            .onHover { randomHovering = $0 }
-            .animation(.easeOut(duration: 0.14), value: randomHovering)
-
-            Button(action: onReview) {
-                HStack(spacing: 9) {
-                    Image(systemName: "checklist").frame(width: 17)
-                    Text("Review photos")
-                    Spacer()
-                }
-                .font(Typography.body)
+            // Relocated from bottom edge into a top-aligned Discover section
+            // (`sidebars.md › Desktop (macOS)`): avoids hiding critical actions when
+            // windows are repositioned, and removes redundant Settings row (`⌘,`).
+            Text("Discover")
+                .font(Typography.footnote.weight(.semibold))
                 .foregroundStyle(theme.textSecondary)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(HoverButtonStyle(horizontalPadding: 0, verticalPadding: 0, cornerRadius: Radius.row))
-            .pointerStyle(.link)
-            .help("Review possible blank, blurred or accidental photos")
+                .padding(.top, 16)
+                .padding(.bottom, 5)
 
-            Button {
-                ui.showSettings = true
-            } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: "slider.horizontal.3")
-                        .frame(width: 17)
-                    Text("Settings…")
-                    Spacer()
-                    Text("⌘,")
-                        .font(.caption2)
-                        .foregroundStyle(theme.textSecondary.opacity(0.72))
-                }
-                .font(Typography.body)
-                .foregroundStyle(settingsHovering ? theme.textPrimary : theme.textSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
-                        .fill(settingsHovering ? theme.hoverFill : .clear)
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .pointerStyle(.link)
-            .onHover { settingsHovering = $0 }
-            .animation(.easeOut(duration: 0.14), value: settingsHovering)
+            PhotoSidebarActionRow(
+                title: "Browse Randomly",
+                systemImage: "shuffle",
+                help: "Show a Random Photo",
+                action: onRandomBrowse
+            )
 
-            VStack(alignment: .leading, spacing: 8) {
+            PhotoSidebarActionRow(
+                title: "Review Photos",
+                systemImage: "checklist",
+                help: "Review Possible Blank, Blurred, or Accidental Photos",
+                action: onReview
+            )
+
+            Spacer(minLength: 12)
+
+            VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(activityTint)
-                        .frame(width: 7, height: 7)
+                    Image(systemName: activity.statusIcon)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(activityTint)
+                        .accessibilityHidden(true)
                     Text("\(store.stats.indexed.formatted()) of \(store.stats.total.formatted()) indexed")
+                        .font(Typography.footnote.weight(.medium))
+                        .monospacedDigit()
                         .foregroundStyle(theme.textPrimary)
                 }
 
@@ -124,78 +82,98 @@ struct PhotoSidebar: View {
 
                 if store.stats.failed > 0 {
                     Label(
-                        "\(store.stats.failed.formatted()) deferred · automatic retry",
+                        "\(store.stats.failed.formatted()) will retry automatically",
                         systemImage: "arrow.clockwise.circle"
                     )
-                        .foregroundStyle(theme.textSecondary)
+                    .foregroundStyle(theme.textSecondary)
                 }
             }
             .font(Typography.footnote)
             .foregroundStyle(theme.textSecondary)
-            .padding(.horizontal, 10)
-            .padding(.top, 12)
-            .overlay(alignment: .top) {
-                Rectangle()
-                    .fill(theme.divider.opacity(0.75))
-                    .frame(height: Layout.hairline)
-            }
+            .padding(10)
+            .background(theme.background.opacity(0.65), in: RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
+            .themedBorder(Radius.field, color: theme.border.opacity(0.7))
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(store.stats.indexed) of \(store.stats.total) photos indexed, \(activity.caption ?? "Ready")")
         }
-        .padding(.horizontal, 8)
-        .padding(.top, Layout.headerHeight)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 10)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var activityTint: Color {
         switch activity {
-        case .indexing: .green
-        case .paused, .completeWithErrors: .orange
-        case .complete: .green
-        case .idle, .waiting, .stale: theme.textSecondary.opacity(0.4)
+        case .indexing: theme.accent
+        case .paused, .completeWithErrors: theme.warning
+        case .complete: theme.success
+        case .idle, .waiting, .stale: theme.textSecondary
         }
+    }
+}
+
+private struct PhotoSidebarActionRow: View {
+    @Environment(ThemeStore.self) private var theme
+    let title: String
+    let systemImage: String
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: systemImage)
+                    .font(Typography.icon)
+                    .foregroundStyle(theme.textSecondary)
+                    .frame(width: 17)
+                Text(title)
+                    .font(Typography.body)
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HoverButtonStyle(horizontalPadding: 0, verticalPadding: 0, cornerRadius: Radius.row))
+        .help(help)
     }
 }
 
 private struct PhotoSidebarRow: View {
     @Environment(ThemeStore.self) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let section: PhotoSection
     let selected: Bool
     let action: () -> Void
-
-    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 9) {
                 Image(systemName: section.systemImage)
+                    .font(Typography.icon)
                     .frame(width: 17)
                     .foregroundStyle(selected ? theme.accent : theme.textSecondary)
                 Text(section.title)
-                    .font(Typography.body)
+                    .font(selected ? Typography.body.weight(.medium) : Typography.body)
                     .foregroundStyle(selected ? theme.textPrimary : theme.textSecondary)
                 Spacer()
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background { rowBackground }
+            .background {
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
+                    .fill(selected ? theme.selectionFill : .clear)
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(HoverButtonStyle(horizontalPadding: 0, verticalPadding: 0, cornerRadius: Radius.row))
-        .pointerStyle(.link)
-        .onHover { hovering = $0 }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
-    }
-
-    private var rowBackground: some View {
-        RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
-            .fill(selected ? theme.selectionFill : (hovering ? theme.hoverFill : .clear))
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
 struct PhotoSearchBar: View {
     @Environment(ThemeStore.self) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.effectiveReduceMotion) private var reduceMotion
     let store: PhotoSearchStore
     let history: SearchHistoryStore
     let encoder: PhotoEncoderStore
@@ -209,92 +187,72 @@ struct PhotoSearchBar: View {
     var body: some View {
         @Bindable var store = store
         HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(focused ? theme.accent : theme.textSecondary)
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(focused ? theme.accent : theme.textSecondary)
 
-                TextField("Search photos…", text: $store.query)
-                    .textFieldStyle(.plain)
-                    .font(Typography.body)
-                    .focused($focused)
-                    .onSubmit { store.submit(history: history, encoder: encoder) }
+            TextField("", text: $store.query,
+                      prompt: Text("Search photos…").foregroundStyle(theme.textSecondary))
+                .textFieldStyle(.plain)
+                .font(Typography.body)
+                .foregroundStyle(theme.textPrimary)
+                .focused($focused)
+                .onSubmit { store.submit(history: history, encoder: encoder) }
 
-                if !store.query.isEmpty {
-                    Button {
-                        store.query = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(clearHovering ? theme.textPrimary : theme.textSecondary)
-                            .frame(width: 20, height: 20)
-                            .background(clearHovering ? theme.hoverFill : .clear, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .pointerStyle(.link)
-                    .help("Clear search")
-                    .accessibilityLabel("Clear search")
-                    .onHover { clearHovering = $0 }
-                }
-
+            if !store.query.isEmpty {
                 Button {
-                    store.submit(history: history, encoder: encoder)
+                    store.query = ""
                 } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 12, weight: .medium))
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(clearHovering ? theme.textPrimary : theme.textSecondary)
                         .frame(width: 24, height: 24)
+                        .background(clearHovering ? theme.hoverFill : .clear, in: Circle())
                 }
-                .buttonStyle(ToolbarButtonStyle())
-                .disabled(store.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .help(String(localized: "Search · Return", bundle: .module))
-                .accessibilityLabel(String(localized: "Search", bundle: .module))
-
-                Rectangle()
-                    .fill(theme.divider.opacity(0.65))
-                    .frame(width: Layout.hairline, height: 13)
-
-                if store.isLoading {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .accessibilityLabel("Searching photos")
-                }
-                Text(resultCountLabel)
-                    .font(Typography.footnote)
-                    .monospacedDigit()
-                    .foregroundStyle(theme.textSecondary.opacity(0.78))
-                    .fixedSize()
+                .buttonStyle(.plain)
+                .help("Clear Search")
+                .accessibilityLabel("Clear Search")
+                .onHover { clearHovering = $0 }
             }
-            .padding(.horizontal, 13)
-            .frame(height: Layout.toolbarControlHeight)
-            .background(theme.panel, in: RoundedRectangle(cornerRadius: Radius.field))
-            .overlay {
-                RoundedRectangle(cornerRadius: Radius.field)
-                    .strokeBorder(
-                        focused
-                            ? theme.accent.opacity(0.55)
-                            : theme.textPrimary.opacity(hovering ? 0.18 : 0.09),
-                        lineWidth: 1
-                    )
-                    .allowsHitTesting(false)
+
+            Rectangle()
+                .fill(theme.divider)
+                .frame(width: Layout.hairline, height: 13)
+
+            if store.isLoading {
+                ProgressView()
+                    .controlSize(.mini)
+                    .accessibilityLabel("Searching Photos")
             }
-            .contentShape(RoundedRectangle(cornerRadius: Radius.field))
-            .onTapGesture { focused = true }
-            .onHover { hovering = $0 }
-
-            // Sits beside the field rather than on its own row below, so the
-            // library grid starts higher and there is no second control strip.
-            PhotoDateFilterButton(selection: $store.timeFilter)
-
-            PhotoImageSizingPicker(selection: $thumbnailContentMode)
+            Text(resultCountLabel)
+                .font(Typography.footnote)
+                .monospacedDigit()
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize()
         }
-        .frame(maxWidth: 520)
+        .padding(.horizontal, 12)
+        .frame(height: Layout.toolbarControlHeight)
+        .background(theme.panel, in: RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
+                .strokeBorder(
+                    focused
+                        ? theme.accent
+                        : (hovering ? theme.textSecondary.opacity(0.45) : theme.border),
+                    lineWidth: focused ? 1.5 : 1
+                )
+                .allowsHitTesting(false)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: Radius.field))
+        .onTapGesture { focused = true }
+        .onHover { hovering = $0 }
         .onChange(of: store.query) { _, newValue in
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 onEmpty()
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: hovering)
-        .animation(.easeOut(duration: 0.16), value: focused)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: focused)
     }
 
     private var resultCountLabel: String {
@@ -305,27 +263,24 @@ struct PhotoSearchBar: View {
     }
 }
 
-private struct PhotoImageSizingPicker: View {
+struct PhotoImageSizingPicker: View {
     @Environment(ThemeStore.self) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.effectiveReduceMotion) private var reduceMotion
     @Binding var selection: ContentMode
     @Namespace private var highlight
 
     var body: some View {
         HStack(spacing: 2) {
             modeButton(.fit, title: "Fit", icon: "arrow.down.right.and.arrow.up.left",
-                       help: "Show the entire image")
+                       help: "Show the Entire Image")
             modeButton(.fill, title: "Fill", icon: "arrow.up.left.and.arrow.down.right",
-                       help: "Fill each card, cropping the edges")
+                       help: "Fill Each Card, Cropping the Edges")
         }
         .padding(3)
         .frame(height: Layout.toolbarControlHeight)
-        .background(theme.hoverFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(theme.panel, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .themedBorder(8)
         .fixedSize()
-        // No grouping modifier here: a container element inside the toolbar
-        // made the whole item report one child's label, so the search field
-        // was announced as “Fit”. Each mode button keeps its own label/hint.
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: selection)
     }
 
@@ -333,9 +288,6 @@ private struct PhotoImageSizingPicker: View {
         Button {
             selection = mode
         } label: {
-            // A `Label` here is picked up by the toolbar as the item's title,
-            // which renamed every control in the search cluster to “Fit”. A
-            // plain icon + text stack keeps the name on this button only.
             HStack(spacing: 4) {
                 Image(systemName: icon)
                 Text(title)
@@ -343,14 +295,15 @@ private struct PhotoImageSizingPicker: View {
                 .labelStyle(.titleAndIcon)
                 .font(Typography.control)
                 .foregroundStyle(selection == mode ? theme.accent : theme.textSecondary)
-                .frame(width: 52, height: 24)
+                .padding(.horizontal, 9)
+                .frame(height: 24)
                 .background {
                     if selection == mode {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(theme.background)
                             .overlay {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(theme.textPrimary.opacity(0.06), lineWidth: 1)
+                                    .strokeBorder(theme.border, lineWidth: 1)
                             }
                             .matchedGeometryEffect(id: "selection", in: highlight)
                     }
@@ -358,11 +311,7 @@ private struct PhotoImageSizingPicker: View {
                 .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(ToolbarButtonStyle(cornerRadius: 6))
-        .pointerStyle(.link)
         .help(help)
-        // The Label text already supplies the accessible name. An explicit
-        // `accessibilityLabel` here leaked upward through the toolbar item and
-        // renamed every control in the search cluster to “Fit”.
         .accessibilityHint(help)
         .accessibilityAddTraits(selection == mode ? .isSelected : [])
     }
@@ -370,7 +319,7 @@ private struct PhotoImageSizingPicker: View {
 
 struct PhotoLandingSearchView: View {
     @Environment(ThemeStore.self) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.effectiveReduceMotion) private var reduceMotion
 
     @Binding var query: String
     let encoder: PhotoEncoderStore
@@ -386,51 +335,42 @@ struct PhotoLandingSearchView: View {
     @FocusState private var focused: Bool
     @State private var hovering = false
     @State private var submitHovering = false
-    @State private var rainbowPhase = 0.0
-
-    private let searchBlue = Color(hex: 0x2463EB)
 
     private var canSubmit: Bool {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
-        VStack(spacing: 18) {
-            searchField
-                .frame(maxWidth: 720)
+        VStack(spacing: 22) {
+            branding
 
-            EncoderLoadNotice(store: encoder)
-                .frame(maxWidth: 720)
+            VStack(spacing: 16) {
+                searchField
+                    .frame(maxWidth: 680)
 
-            entries
-        }
-            .frame(maxWidth: 720)
-            .overlay(alignment: .top) {
-                branding
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.bottom, 32)
-                    .alignmentGuide(.top) { $0[.bottom] }
+                EncoderLoadNotice(store: encoder)
+                    .frame(maxWidth: 680)
+
+                entries
             }
+        }
+        .frame(maxWidth: 680)
+        .padding(.bottom, 28)
     }
 
-    /// Ways into the library that don't require typing a query first.
+    /// Quiet browse escapes — Settings already lives in the toolbar & `⌘,`.
     private var entries: some View {
         VStack(spacing: 12) {
             HStack(spacing: 10) {
                 LandingEntryButton(
-                    title: "Browse library",
+                    title: "Browse Library",
                     systemImage: "photo.on.rectangle.angled",
                     action: onBrowse
                 )
                 LandingEntryButton(
-                    title: "Browse randomly",
+                    title: "Browse Randomly",
                     systemImage: "shuffle",
                     action: onRandomBrowse
-                )
-                LandingEntryButton(
-                    title: "Settings",
-                    systemImage: "slider.horizontal.3",
-                    action: onSettings
                 )
                 if showsQuickIndex, let onSetup {
                     LandingEntryButton(
@@ -441,12 +381,11 @@ struct PhotoLandingSearchView: View {
                 }
             }
 
-            // Appears once the index count lands; kept out of the button label so
-            // the buttons never change width while the library loads.
             if indexedCount > 0 {
                 Text("\(indexedCount.formatted()) photos indexed")
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.textSecondary.opacity(0.85))
+                    .font(Typography.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(theme.textSecondary)
             }
         }
     }
@@ -454,16 +393,16 @@ struct PhotoLandingSearchView: View {
     private var branding: some View {
         VStack(spacing: 0) {
             AppIconView()
-                .scaleEffect(96 / 1024)
-                .frame(width: 96, height: 96)
+                .scaleEffect(88 / 1024)
+                .frame(width: 88, height: 88)
                 .accessibilityHidden(true)
                 .allowsHitTesting(false)
-                .padding(.bottom, 12)
+                .padding(.bottom, 14)
 
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
+                // Native SF Pro optical tracking (`typography.md › macOS tracking values`).
                 Text("Photo Search")
-                    .font(.system(size: 32, weight: .semibold))
-                    .tracking(-0.7)
+                    .font(.system(size: 30, weight: .semibold))
                     .foregroundStyle(theme.textPrimary)
 
                 Text("Find a photo from what you remember.")
@@ -476,120 +415,76 @@ struct PhotoLandingSearchView: View {
     private var searchField: some View {
         HStack(spacing: 12) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(searchBlue)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(focused ? theme.accent : theme.textSecondary)
                 .accessibilityHidden(true)
 
-            TextField("", text: $query)
+            // Native `prompt:` keeps the hint visible when auto-focused on launch
+            // while still allowing macOS IME marked text to replace it cleanly.
+            TextField("", text: $query,
+                      prompt: Text("Describe a photo, a moment, or text…").foregroundStyle(theme.textSecondary))
                 .textFieldStyle(.plain)
                 .font(.system(size: 17))
                 .foregroundStyle(theme.textPrimary)
                 .focused($focused)
                 .onSubmit(submit)
-                .overlay(alignment: .leading) {
-                    // Hidden while focused: during IME composition the field is
-                    // still empty, so an overlay placeholder would draw on top of
-                    // the marked text the input method is composing.
-                    if query.isEmpty && !focused {
-                        Text("Describe a photo, a moment, or text…")
-                            .font(.system(size: 17))
-                            .foregroundStyle(theme.textSecondary)
-                            .lineLimit(1)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
                 .accessibilityLabel("Search photos")
                 .accessibilityHint("Describe a photo, a moment, or text")
 
             Button(action: submit) {
                 Image(systemName: "arrow.up")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(canSubmit ? Color.white : theme.textSecondary)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .background(
                         canSubmit
-                            ? searchBlue.opacity(submitHovering ? 0.85 : 1)
-                            : theme.textSecondary.opacity(0.08),
+                            ? theme.accentFill.opacity(submitHovering ? 0.88 : 1.0)
+                            : theme.textPrimary.opacity(0.07),
                         in: Circle()
                     )
             }
             .buttonStyle(.plain)
-            .pointerStyle(.link)
             .disabled(!canSubmit)
             .help("Search · Return")
             .accessibilityLabel("Search")
             .onHover { submitHovering = $0 }
         }
-        .padding(.leading, 22)
-        .padding(.trailing, 14)
-        .frame(height: 64)
+        .padding(.leading, 20)
+        .padding(.trailing, 12)
+        .frame(height: 58)
         .modifier(SearchGlassSurface(active: focused, hovering: hovering))
-        // A blurred 7pt stroke used to sit behind the glass. At 64pt tall the
-        // 12pt blur spread the rainbow a third of the way into the capsule, so
-        // the field read as a glowing rainbow tube instead of a text field.
-        // The border below carries the accent now; nothing bleeds inward.
+        // Signature Optical Glass capsule: calm neutral border at rest, crisp
+        // calibrated Optical Cobalt accent ring when focused (no spinning rainbow).
         .overlay {
-            ZStack {
-                Capsule()
-                    .strokeBorder(
-                        theme.textPrimary.opacity(focused ? 0.05 : 0.12),
-                        lineWidth: 1
-                    )
-
-                Capsule()
-                    .strokeBorder(rainbowGradient, lineWidth: 1)
-                    .opacity(focused ? 0.55 : (hovering ? 0.42 : 0.26))
-
-                Capsule()
-                    .strokeBorder(
-                        LinearGradient(colors: [.white.opacity(0.65), .clear],
-                                       startPoint: .top, endPoint: .bottom),
-                        lineWidth: 0.75
-                    )
-                    .padding(1.5)
-            }
-            .allowsHitTesting(false)
+            Capsule()
+                .strokeBorder(
+                    focused
+                        ? theme.accent
+                        : (hovering ? theme.textSecondary.opacity(0.45) : theme.border),
+                    lineWidth: focused ? 1.5 : 1
+                )
+                .allowsHitTesting(false)
         }
-        .shadow(color: .black.opacity(0.045), radius: 16, y: 7)
+        .shadow(color: .black.opacity(0.06), radius: 18, y: 8)
         .shadow(
-            color: searchBlue.opacity(focused ? 0.07 : 0),
-            radius: 12,
+            color: theme.accent.opacity(focused ? 0.14 : 0),
+            radius: 14,
             y: 4
         )
         .contentShape(Capsule())
         .onTapGesture { focused = true }
         .onHover { hovering = $0 }
-        .task(id: reduceMotion) {
+        .task {
             focused = true
-            rainbowPhase = 0
-            guard !reduceMotion else { return }
-            withAnimation(.linear(duration: 18).repeatForever(autoreverses: false)) {
-                rainbowPhase = 360
-            }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: hovering)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: focused)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: canSubmit)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hovering)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: focused)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: canSubmit)
     }
 
     private func submit() {
         guard canSubmit else { return }
         onSubmit()
-    }
-
-    private var rainbowGradient: AngularGradient {
-        AngularGradient(
-            colors: [
-                Color(hex: 0x4B83F5), Color(hex: 0x51CDBF),
-                Color(hex: 0xF3C565), Color(hex: 0xF58D9B),
-                Color(hex: 0xB08AE8), Color(hex: 0x76C5F4),
-                Color(hex: 0x4B83F5)
-            ],
-            center: .center,
-            startAngle: .degrees(rainbowPhase),
-            endAngle: .degrees(rainbowPhase + 360)
-        )
     }
 }
 
@@ -640,7 +535,7 @@ struct EncoderLoadNotice: View {
 /// command name, so the entries stay visible without competing with the field.
 private struct LandingEntryButton: View {
     @Environment(ThemeStore.self) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.effectiveReduceMotion) private var reduceMotion
 
     let title: String
     let systemImage: String
@@ -650,21 +545,21 @@ private struct LandingEntryButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 Image(systemName: systemImage)
                     .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(hovering ? theme.accent : theme.textSecondary)
                 Text(title)
                     .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(theme.textPrimary)
             }
-            .foregroundStyle(hovering ? theme.textPrimary : theme.textSecondary)
             .padding(.horizontal, 14)
             .frame(height: 34)
-            .background(Capsule().fill(theme.textPrimary.opacity(hovering ? 0.10 : 0.06)))
-            .overlay { Capsule().strokeBorder(theme.textPrimary.opacity(0.08), lineWidth: 1) }
+            .background(Capsule().fill(hovering ? theme.hoverFill : theme.panel))
+            .overlay { Capsule().strokeBorder(theme.border, lineWidth: 1) }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .pointerStyle(.link)
         .onHover { hovering = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
     }
@@ -672,21 +567,28 @@ private struct LandingEntryButton: View {
 
 private struct SearchGlassSurface: ViewModifier {
     @Environment(ThemeStore.self) private var theme
+    @Environment(\.effectiveReduceTransparency) private var reduceTransparency
     let active: Bool
     let hovering: Bool
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(macOS 26, *) {
+        // `liquid-glass.md › Which variant` + `Review checklist #5`:
+        // Use `.regular` (not `.clear`) over plain surfaces, with an opaque
+        // fallback when Reduce Transparency is enabled.
+        if reduceTransparency {
+            content
+                .background(theme.panel, in: Capsule())
+        } else if #available(macOS 26, *) {
             content
                 .background(
-                    theme.panel.opacity(active ? 0.34 : (hovering ? 0.26 : 0.20)),
+                    theme.panel.opacity(active ? 0.55 : (hovering ? 0.48 : 0.42)),
                     in: Capsule()
                 )
-                .glassEffect(.clear.interactive(), in: .capsule)
+                .glassEffect(.regular.interactive(), in: .capsule)
         } else {
             content
-                .background(.ultraThinMaterial, in: Capsule())
+                .background(.regularMaterial, in: Capsule())
                 .background(
                     theme.panel.opacity(active ? 0.55 : (hovering ? 0.45 : 0.36)),
                     in: Capsule()
@@ -823,8 +725,7 @@ struct PhotoGrid: View {
                     } actions: {
                         Button("Quick Index", action: onSetup)
                             .buttonStyle(.borderedProminent)
-                            .tint(theme.accent)
-                            .pointerStyle(.link)
+                            .tint(theme.accentFill)
                     }
                 } else {
                     ContentUnavailableView("Unable to open the photo index",
@@ -849,11 +750,10 @@ struct PhotoGrid: View {
 struct PhotoInspector: View {
     @Environment(ThemeStore.self) private var theme
     @Environment(ErrorStore.self) private var errors
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let store: PhotoSearchStore
     var showsThumbnail = true
+    var onSelectTag: ((String) -> Void)? = nil
 
-    @State private var thumbnailHovering = false
     @State private var revealsSensitiveText = false
 
     var body: some View {
@@ -868,22 +768,9 @@ struct PhotoInspector: View {
                         PhotoThumbnailView(path: photo.thumbnailPath, assetID: photo.id, contentMode: .fit)
                             .frame(maxWidth: .infinity)
                             .frame(height: 180)
-                            .background(theme.panel.opacity(0.4))
+                            .background(theme.background.opacity(0.6))
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(
-                                        thumbnailHovering ? theme.accent.opacity(0.55) : theme.border.opacity(0.55),
-                                        lineWidth: thumbnailHovering ? 1 : Layout.hairline
-                                    )
-                            }
-                            .scaleEffect(thumbnailHovering && !reduceMotion ? 1.008 : 1)
-                            .shadow(color: .black.opacity(thumbnailHovering ? 0.14 : 0.05),
-                                    radius: thumbnailHovering ? 10 : 4,
-                                    y: thumbnailHovering ? 4 : 2)
-                            .onHover { thumbnailHovering = $0 }
-                            .animation(reduceMotion ? nil : .easeOut(duration: 0.15),
-                                       value: thumbnailHovering)
+                            .themedBorder(12, color: theme.border.opacity(0.75))
                     }
 
                     if containsSensitiveText(in: photo) {
@@ -898,19 +785,19 @@ struct PhotoInspector: View {
                             }
                             .buttonStyle(HoverButtonStyle(horizontalPadding: 6, verticalPadding: 3))
                             .foregroundStyle(theme.accent)
-                            .pointerStyle(.link)
                         }
-                        .font(.caption2.weight(.medium))
+                        .font(Typography.footnote.weight(.medium))
                         .foregroundStyle(theme.textSecondary)
                     }
 
-                    inspectorSection("AI SUMMARY") {
+                    inspectorSection("AI Summary") {
                         Text(display(photo.annotation?.shortCaption ?? photo.shortCaption))
                             .font(.body.weight(.medium))
+                            .foregroundStyle(theme.textPrimary)
                     }
 
                     if let annotation = photo.annotation {
-                        inspectorSection("ANALYSIS") {
+                        inspectorSection("Analysis") {
                             StructuredDescriptionView(
                                 annotation: annotation,
                                 revealsSensitiveText: revealsSensitiveText
@@ -920,12 +807,12 @@ struct PhotoInspector: View {
 
                     let tags = uniqueTags((photo.annotation?.topics ?? []) + (photo.annotation?.entities ?? []))
                     if !tags.isEmpty {
-                        inspectorSection("TAGS") {
-                            FlowTags(tags: Array(tags.prefix(16)).map(display))
+                        inspectorSection("Tags") {
+                            FlowTags(tags: Array(tags.prefix(16)).map(display), onSelectTag: onSelectTag)
                         }
                     }
 
-                    inspectorSection("DETAILS") {
+                    inspectorSection("Details") {
                         metadataRow("Type", photo.displayAssetType)
                         if let duration = photo.displayDuration { metadataRow(String(localized: "Duration", bundle: .module), duration) }
                         if let model = photo.model { metadataRow("Model", model) }
@@ -936,14 +823,14 @@ struct PhotoInspector: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.top, Layout.headerHeight + 14)
+                .padding(.top, 12)
                 .padding(.bottom, 14)
             }
             .onChange(of: store.selectedID) { _, _ in
                 revealsSensitiveText = false
             }
         } else {
-            ContentUnavailableView("Select a photo", systemImage: "photo")
+            ContentUnavailableView("Select a Photo", systemImage: "photo")
         }
     }
 
@@ -951,7 +838,7 @@ struct PhotoInspector: View {
                                                   @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title)
-                .font(Typography.footnote)
+                .font(Typography.footnote.weight(.semibold))
                 .foregroundStyle(theme.textSecondary)
             content()
         }
@@ -1072,29 +959,18 @@ private struct StructuredDescriptionView: View {
 
                     if showsFullDescription {
                         Text(display(full))
-                            .font(.caption)
+                            .font(Typography.caption)
                             .foregroundStyle(theme.textSecondary)
                             .textSelection(.enabled)
                             .padding(.horizontal, 10)
                             .padding(.bottom, 8)
                     }
                 }
-                .photoGlassSurface(
-                    radius: 9,
-                    tintOpacity: fullDescriptionHovering ? 0.30 : 0.20,
-                    interactive: true
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(
-                            fullDescriptionHovering ? theme.accent.opacity(0.48) : theme.border.opacity(0.45),
-                            lineWidth: Layout.hairline
-                        )
-                }
-                .scaleEffect(fullDescriptionHovering && !reduceMotion ? 1.008 : 1)
+                // `liquid-glass.md › Where the material belongs`: content cards use
+                // calm opaque surfaces instead of stacked `.clear` Liquid Glass.
+                .background(theme.background.opacity(0.82), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .themedBorder(9, color: fullDescriptionHovering ? theme.accent.opacity(0.55) : theme.border)
                 .onHover { fullDescriptionHovering = $0 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.15),
-                           value: fullDescriptionHovering)
             }
         }
     }
@@ -1102,35 +978,19 @@ private struct StructuredDescriptionView: View {
     private func descriptionBlock<Content: View>(title: String,
                                                   systemImage: String,
                                                   @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 6) {
             Label(title, systemImage: systemImage)
-                .font(.caption.weight(.semibold))
+                .font(Typography.control)
                 .foregroundStyle(theme.textPrimary)
             content()
-                .font(.caption)
+                .font(Typography.caption)
                 .foregroundStyle(theme.textSecondary)
                 .textSelection(.enabled)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .photoGlassSurface(
-            radius: 10,
-            tintOpacity: hoveredBlock == title ? 0.32 : 0.22,
-            interactive: true
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(
-                    hoveredBlock == title ? theme.accent.opacity(0.48) : theme.border.opacity(0.7),
-                    lineWidth: Layout.hairline
-                )
-        }
-        .scaleEffect(hoveredBlock == title && !reduceMotion ? 1.008 : 1)
-        .shadow(color: .black.opacity(hoveredBlock == title ? 0.12 : 0.03),
-                radius: hoveredBlock == title ? 8 : 3,
-                y: hoveredBlock == title ? 3 : 1)
-        .onHover { hovering in hoveredBlock = hovering ? title : nil }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hoveredBlock)
+        .background(theme.background.opacity(0.82), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .themedBorder(10, color: theme.border)
     }
 
     private func bulletList(_ items: [String]) -> some View {
@@ -1480,11 +1340,12 @@ struct ViewerToolbarButton: View {
 
 private struct FlowTags: View {
     let tags: [String]
+    var onSelectTag: ((String) -> Void)? = nil
 
     var body: some View {
         TagFlowLayout(spacing: 6) {
             ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
-                HoverTag(text: tag)
+                HoverTag(text: tag, onTap: onSelectTag.map { cb in { cb(tag) } })
             }
         }
     }
@@ -1492,28 +1353,44 @@ private struct FlowTags: View {
 
 private struct HoverTag: View {
     @Environment(ThemeStore.self) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let text: String
+    var onTap: (() -> Void)? = nil
 
     @State private var hovering = false
 
     var body: some View {
+        Group {
+            if let onTap {
+                Button(action: onTap) {
+                    tagBody(interactive: true)
+                }
+                .buttonStyle(.plain)
+                .help("Search for “\(text)”")
+            } else {
+                tagBody(interactive: false)
+            }
+        }
+    }
+
+    private func tagBody(interactive: Bool) -> some View {
         Text(text)
-            .font(.caption)
+            .font(Typography.footnote)
             .lineLimit(1)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(theme.accent.opacity(hovering ? 0.22 : 0.12), in: Capsule())
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                theme.accent.opacity(interactive && hovering ? 0.20 : 0.10),
+                in: Capsule()
+            )
             .overlay {
                 Capsule()
-                    .strokeBorder(theme.accent.opacity(hovering ? 0.45 : 0.12),
-                                  lineWidth: Layout.hairline)
+                    .strokeBorder(
+                        theme.accent.opacity(interactive && hovering ? 0.45 : 0.18),
+                        lineWidth: Layout.hairline
+                    )
             }
             .foregroundStyle(theme.textPrimary)
-            .scaleEffect(hovering && !reduceMotion ? 1.045 : 1)
-            .offset(y: hovering && !reduceMotion ? -1 : 0)
-            .onHover { hovering = $0 }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+            .onHover { if interactive { hovering = $0 } }
     }
 }
 

@@ -76,8 +76,9 @@ struct ContentView: View {
     var body: some View {
         appContent
             .disabled(ui.showSettings || ui.showOnboarding)
+            .accessibilityHidden(ui.showSettings || ui.showOnboarding)
             .toolbar { libraryToolbar }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: hasEnteredSearch)
+            .animation(reduceMotion || a11y.reduceMotion ? nil : .easeOut(duration: 0.22), value: hasEnteredSearch)
             .overlay {
                 if ui.showSettings {
                     SettingsModal(model: model, ui: ui, a11y: a11y, history: searchHistory,
@@ -101,15 +102,16 @@ struct ContentView: View {
                         .transition(.opacity)
                 }
             }
-            .animation(.easeInOut(duration: 0.18), value: ui.showSettings)
-            .animation(.easeInOut(duration: 0.18), value: ui.showOnboarding)
+            .animation(reduceMotion || a11y.reduceMotion ? nil : .easeInOut(duration: 0.18), value: ui.showSettings)
+            .animation(reduceMotion || a11y.reduceMotion ? nil : .easeInOut(duration: 0.18), value: ui.showOnboarding)
             // The encoder host also exits when its stdin closes, so a crash still
             // releases the model; this just makes the normal quit explicit.
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                 encoder.shutdown()
             }
             .overlay(alignment: .bottom) {
-                if !ui.showOnboarding, let issue = connection.issue {
+                // Never overlay connection notices on top of modal Settings or Onboarding surfaces.
+                if !ui.showOnboarding, !ui.showSettings, let issue = connection.issue {
                     PhotoConnectionNotice(issue: issue, isChecking: connection.isChecking) {
                         ModelProviderSettings.resumeWorker()
                         Task { await connection.refresh() }
@@ -122,10 +124,11 @@ struct ContentView: View {
                     .transition(.opacity)
                 }
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: connection.issue)
+            .animation(reduceMotion || a11y.reduceMotion ? nil : .easeOut(duration: 0.18), value: connection.issue)
             .focusedSceneValue(\.uiState, ui)
             .focusedSceneValue(\.transparencyModel, model)
             .focusedSceneValue(\.accessibilitySettings, a11y)
+            .environment(\.reduceMotionOverride, a11y.reduceMotion)
             .environment(\.reduceTransparencyOverride, a11y.reduceTransparency)
             .environment(\.increaseContrastOverride, a11y.increaseContrast)
             .environment(errors)
@@ -208,9 +211,11 @@ struct ContentView: View {
             ToolbarItem(placement: .navigation) {
                 if hasEnteredSearch {
                     ViewerToolbarButton(systemImage: "sidebar.left",
-                                        tooltip: ui.leftSidebarVisible ? "Hide sidebar" : "Show sidebar",
-                                        isActive: ui.leftSidebarVisible) {
-                        ui.leftSidebarVisible.toggle()
+                                        tooltip: ui.leftSidebarVisible ? "Hide Sidebar" : "Show Sidebar",
+                                        isActive: false) {
+                        withAnimation(reduceMotion || a11y.reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                            ui.leftSidebarVisible.toggle()
+                        }
                     }.disabled(ui.showSettings || ui.showOnboarding)
                 }
             }
@@ -220,35 +225,42 @@ struct ContentView: View {
                     ToolbarItem(placement: .principal) {
                         librarySearchBar
                     }
-                    // These controls supply their own surfaces. A shared system
-                    // capsule would wrap the field and segmented picker again.
                     .sharedBackgroundVisibility(.hidden)
                 } else {
                     ToolbarItem(placement: .principal) {
                         librarySearchBar
                     }
                 }
-            } else if #available(macOS 26.0, *) {
-                ToolbarItem(placement: .principal) {
-                    Text("Photo Search").font(.headline)
-                }
-                // Informational titles are not toolbar actions. The current
-                // SDK otherwise gives this custom item a button-like backing.
-                .sharedBackgroundVisibility(.hidden)
             } else {
-                ToolbarItem(placement: .principal) {
-                    Text("Photo Search").font(.headline)
+                // Keep `.primaryAction` anchored to the trailing edge without
+                // repeating the app name in the toolbar (`toolbars.md › Titles`).
+                if #available(macOS 26.0, *) {
+                    ToolbarItem(placement: .principal) {
+                        Color.clear.frame(width: 1, height: 1)
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                } else {
+                    ToolbarItem(placement: .principal) {
+                        Color.clear.frame(width: 1, height: 1)
+                    }
                 }
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                ViewerToolbarButton(systemImage: "gearshape", tooltip: "Settings") {
-                    ui.showSettings = true
-                }.disabled(ui.showSettings || ui.showOnboarding)
                 if hasEnteredSearch {
+                    PhotoDateFilterButton(selection: $store.timeFilter)
+                        .disabled(ui.showSettings || ui.showOnboarding)
+                    PhotoImageSizingPicker(selection: $thumbnailContentMode)
+                        .disabled(ui.showSettings || ui.showOnboarding)
                     ViewerToolbarButton(systemImage: "sidebar.right",
-                                        tooltip: ui.rightSidebarVisible ? "Hide info" : "Show info",
+                                        tooltip: ui.rightSidebarVisible ? "Hide Inspector" : "Show Inspector",
                                         isActive: ui.rightSidebarVisible) {
-                        ui.rightSidebarVisible.toggle()
+                        withAnimation(reduceMotion || a11y.reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                            ui.rightSidebarVisible.toggle()
+                        }
+                    }.disabled(ui.showSettings || ui.showOnboarding)
+                } else {
+                    ViewerToolbarButton(systemImage: "gearshape", tooltip: "Settings") {
+                        ui.showSettings = true
                     }.disabled(ui.showSettings || ui.showOnboarding)
                 }
             }
@@ -259,10 +271,14 @@ struct ContentView: View {
     private var librarySearchBar: some View {
         PhotoSearchBar(store: store, history: searchHistory, encoder: encoder,
                        thumbnailContentMode: $thumbnailContentMode) {
-            if pendingLibraryJump == nil { returnToLanding() }
+            // Clearing search stays in the Library and shows all items in the
+            // active section instead of abruptly ejecting back to Landing.
+            if pendingLibraryJump == nil {
+                store.clearSearch()
+                store.reload(encoder: encoder)
+            }
         }
-        // Leave room for the field beside the date filter and view picker.
-        .frame(minWidth: 380, idealWidth: 460, maxWidth: 520)
+        .frame(minWidth: 320, idealWidth: 420, maxWidth: 480)
         .disabled(ui.showSettings || ui.showOnboarding)
     }
 
@@ -301,7 +317,10 @@ struct ContentView: View {
                                 .overlay {
                                     PhotoInspector(
                                         store: store,
-                                        showsThumbnail: !store.isViewerPresented
+                                        showsThumbnail: !store.isViewerPresented,
+                                        onSelectTag: { tag in
+                                            beginSearch(tag)
+                                        }
                                     )
                                 }
                                 .overlay(alignment: .leading) {
@@ -385,10 +404,10 @@ struct ContentView: View {
             theme.background
 
             RadialGradient(
-                colors: [Color(hex: 0x2463EB).opacity(0.035), .clear],
+                colors: [theme.accent.opacity(0.045), .clear],
                 center: .center,
                 startRadius: 24,
-                endRadius: 360
+                endRadius: 380
             )
         }
         .ignoresSafeArea()

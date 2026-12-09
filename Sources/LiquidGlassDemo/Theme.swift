@@ -6,10 +6,10 @@ enum ThemeID: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// A full semantic palette (each color adaptive to light/dark).
+/// A full semantic palette (each color adaptive to light/dark + increased contrast).
 struct Palette {
     let background, panel, border, divider: Color
-    let textPrimary, textSecondary, accent, gridLine: Color
+    let textPrimary, textSecondary, accent, accentFill, gridLine: Color
     let bgLightHex, bgDarkHex: UInt32
     /// Accent as raw hex per appearance, for pure-hex color math (mesh tinting).
     let accentLightHex, accentDarkHex: UInt32
@@ -51,16 +51,19 @@ final class ThemeStore {
     var textPrimary: Color { p.textPrimary }
     var textSecondary: Color { p.textSecondary }
     var accent: Color { p.accent }
+    /// Prominent button fill calibrated so white text stays >= 5.4:1 in both Light & Dark.
+    var accentFill: Color { p.accentFill }
     var gridLine: Color { p.gridLine }
-    var success: Color { Color(nsColor: .systemGreen) }
-    var danger: Color { Color(nsColor: .systemRed) }
+    var success: Color { Color(lightHex: 0x1D7A46, darkHex: 0x4CD97B) }
+    var warning: Color { Color(lightHex: 0xA65400, darkHex: 0xF5A623) }
+    var danger: Color { Color(lightHex: 0xC62828, darkHex: 0xFF6B6B) }
 
     /// Subtle theme-aware fill for hovered icon buttons (adapts light/dark instead
     /// of a hardcoded white that vanishes in light mode).
-    var hoverFill: Color { textPrimary.opacity(0.10) }
+    var hoverFill: Color { textPrimary.opacity(0.08) }
 
-    /// Fill for a selected list/nav row.
-    var selectionFill: Color { textPrimary.opacity(0.06) }
+    /// Fill for a selected list/nav row — clear visual separation in both modes.
+    var selectionFill: Color { accent.opacity(0.13) }
 
     /// AppKit dynamic color for the window/titlebar fill (resolves per appearance).
     var backgroundNSColor: NSColor {
@@ -68,69 +71,80 @@ final class ThemeStore {
         return NSColor(name: nil) { $0.isDark ? NSColor(hex: dark) : NSColor(hex: light) }
     }
 
-    // Shared across themes.
-    private static let textPrimary = Color(lightHex: 0x1F2328, darkHex: 0xDDE1E7)
-    private static let textSecondary = Color(lightHex: 0x6A737D, darkHex: 0x868D98)
+    // Shared across themes — calibrated for WCAG AA/AAA (>= 6.2:1 on panel)
+    // with automatic Increased Contrast variants per Apple HIG (color.md / dark-mode.md).
+    private static let textPrimary = Color(lightHex: 0x181B20, darkHex: 0xE6EAF0)
+    private static let textSecondary = Color(lightHex: 0x525B66, darkHex: 0x9AA3B0,
+                                             highContrastLightHex: 0x3C434D,
+                                             highContrastDarkHex: 0xBCC4D0)
     private static let gridLine = Color(lightHex: 0x000000, darkHex: 0xFFFFFF)
 
-    /// Default palette, also used as the fallback when a lookup somehow misses.
+    /// Default "Darkroom / Slate" palette: chromatically neutral gallery paper & darkroom slate
+    /// so photographs render without color cast, paired with Optical Cobalt accent.
     static let slate = Palette(
-        background: Color(lightHex: 0xFFFFFF, darkHex: 0x0B0D12),
-        panel: Color(lightHex: 0xF5F6F8, darkHex: 0x14171F),
-        border: Color(lightHex: 0xE1E4E8, darkHex: 0x262B36),
-        divider: Color(lightHex: 0xE1E4E8, darkHex: 0x333A47),
+        background: Color(lightHex: 0xFAFAFB, darkHex: 0x111318),
+        panel: Color(lightHex: 0xF1F3F6, darkHex: 0x1A1E26),
+        border: Color(lightHex: 0xD6DCE3, darkHex: 0x2C3240,
+                      highContrastLightHex: 0x8C95A1, highContrastDarkHex: 0x566074),
+        divider: Color(lightHex: 0xDDE2E8, darkHex: 0x303746),
         textPrimary: textPrimary, textSecondary: textSecondary,
-        accent: Color(lightHex: 0x4169E1, darkHex: 0x5E7CE0),
-        gridLine: gridLine, bgLightHex: 0xFFFFFF, bgDarkHex: 0x0B0D12,
-        accentLightHex: 0x4169E1, accentDarkHex: 0x5E7CE0)
+        accent: Color(lightHex: 0x2457C5, darkHex: 0x6B9BFF),
+        accentFill: Color(lightHex: 0x2457C5, darkHex: 0x2E62D6),
+        gridLine: gridLine, bgLightHex: 0xFAFAFB, bgDarkHex: 0x111318,
+        accentLightHex: 0x2457C5, accentDarkHex: 0x6B9BFF)
 
     static let palettes: [ThemeID: Palette] = [
         .slate: slate,
         .nous: Palette(
-            background: Color(lightHex: 0xFFFFFF, darkHex: 0x0E1420),
-            panel: Color(lightHex: 0xF3F5F9, darkHex: 0x161E2E),
-            border: Color(lightHex: 0xE1E4E8, darkHex: 0x25304A),
-            divider: Color(lightHex: 0xE1E4E8, darkHex: 0x2E3B5A),
+            background: Color(lightHex: 0xFAFBFD, darkHex: 0x0E1420),
+            panel: Color(lightHex: 0xEFF3FA, darkHex: 0x161E2E),
+            border: Color(lightHex: 0xD2DCEA, darkHex: 0x25304A),
+            divider: Color(lightHex: 0xD8E1EE, darkHex: 0x2E3B5A),
             textPrimary: textPrimary, textSecondary: textSecondary,
-            accent: Color(lightHex: 0x2E6BE6, darkHex: 0x5B8DEF),
-            gridLine: gridLine, bgLightHex: 0xFFFFFF, bgDarkHex: 0x0E1420,
-            accentLightHex: 0x2E6BE6, accentDarkHex: 0x5B8DEF),
+            accent: Color(lightHex: 0x2057C9, darkHex: 0x699BF7),
+            accentFill: Color(lightHex: 0x2057C9, darkHex: 0x2B5FD0),
+            gridLine: gridLine, bgLightHex: 0xFAFBFD, bgDarkHex: 0x0E1420,
+            accentLightHex: 0x2057C9, accentDarkHex: 0x699BF7),
         .midnight: Palette(
-            background: Color(lightHex: 0xFFFFFF, darkHex: 0x12122A),
-            panel: Color(lightHex: 0xF4F3FA, darkHex: 0x1B1B38),
-            border: Color(lightHex: 0xE4E1EE, darkHex: 0x2E2C55),
-            divider: Color(lightHex: 0xE4E1EE, darkHex: 0x38356A),
+            background: Color(lightHex: 0xFBFBFD, darkHex: 0x12122A),
+            panel: Color(lightHex: 0xF2F0FA, darkHex: 0x1B1B38),
+            border: Color(lightHex: 0xD8D3EA, darkHex: 0x2E2C55),
+            divider: Color(lightHex: 0xDDD9EE, darkHex: 0x38356A),
             textPrimary: textPrimary, textSecondary: textSecondary,
-            accent: Color(lightHex: 0x6D5FD6, darkHex: 0x9385F0),
-            gridLine: gridLine, bgLightHex: 0xFFFFFF, bgDarkHex: 0x12122A,
-            accentLightHex: 0x6D5FD6, accentDarkHex: 0x9385F0),
+            accent: Color(lightHex: 0x5748BF, darkHex: 0xA498F7),
+            accentFill: Color(lightHex: 0x5748BF, darkHex: 0x5B4CC4),
+            gridLine: gridLine, bgLightHex: 0xFBFBFD, bgDarkHex: 0x12122A,
+            accentLightHex: 0x5748BF, accentDarkHex: 0xA498F7),
         .ember: Palette(
             background: Color(lightHex: 0xFFFBF8, darkHex: 0x1E1210),
-            panel: Color(lightHex: 0xF7EFE9, darkHex: 0x2A1B16),
-            border: Color(lightHex: 0xEBDED5, darkHex: 0x3E2A22),
-            divider: Color(lightHex: 0xEBDED5, darkHex: 0x4A2E24),
+            panel: Color(lightHex: 0xF6ECE5, darkHex: 0x2A1B16),
+            border: Color(lightHex: 0xE2D0C4, darkHex: 0x3E2A22),
+            divider: Color(lightHex: 0xE6D7CC, darkHex: 0x4A2E24),
             textPrimary: textPrimary, textSecondary: textSecondary,
-            accent: Color(lightHex: 0xC0562E, darkHex: 0xE0793F),
+            accent: Color(lightHex: 0xA33F1B, darkHex: 0xF08B54),
+            accentFill: Color(lightHex: 0xA33F1B, darkHex: 0xB34620),
             gridLine: gridLine, bgLightHex: 0xFFFBF8, bgDarkHex: 0x1E1210,
-            accentLightHex: 0xC0562E, accentDarkHex: 0xE0793F),
+            accentLightHex: 0xA33F1B, accentDarkHex: 0xF08B54),
         .mono: Palette(
-            background: Color(lightHex: 0xFFFFFF, darkHex: 0x0E0E0E),
-            panel: Color(lightHex: 0xF4F4F4, darkHex: 0x181818),
-            border: Color(lightHex: 0xE2E2E2, darkHex: 0x2A2A2A),
-            divider: Color(lightHex: 0xE2E2E2, darkHex: 0x333333),
+            background: Color(lightHex: 0xFAFAFA, darkHex: 0x111111),
+            panel: Color(lightHex: 0xF0F0F0, darkHex: 0x1A1A1A),
+            border: Color(lightHex: 0xD5D5D5, darkHex: 0x2E2E2E),
+            divider: Color(lightHex: 0xDCDCDC, darkHex: 0x353535),
             textPrimary: textPrimary, textSecondary: textSecondary,
-            accent: Color(lightHex: 0x555555, darkHex: 0xAAAAAA),
-            gridLine: gridLine, bgLightHex: 0xFFFFFF, bgDarkHex: 0x0E0E0E,
-            accentLightHex: 0x555555, accentDarkHex: 0xAAAAAA),
+            accent: Color(lightHex: 0x454950, darkHex: 0xB8BEC7),
+            accentFill: Color(lightHex: 0x454950, darkHex: 0x454950),
+            gridLine: gridLine, bgLightHex: 0xFAFAFA, bgDarkHex: 0x111111,
+            accentLightHex: 0x454950, accentDarkHex: 0xB8BEC7),
         .cyberpunk: Palette(
-            background: Color(lightHex: 0xFFFFFF, darkHex: 0x060A06),
-            panel: Color(lightHex: 0xF1F7F2, darkHex: 0x0E160E),
-            border: Color(lightHex: 0xDDE8DD, darkHex: 0x1C2A1C),
-            divider: Color(lightHex: 0xDDE8DD, darkHex: 0x24361F),
+            background: Color(lightHex: 0xF9FCF9, darkHex: 0x060A06),
+            panel: Color(lightHex: 0xEEF6EF, darkHex: 0x0E160E),
+            border: Color(lightHex: 0xCADEC9, darkHex: 0x1C2A1C),
+            divider: Color(lightHex: 0xD2E4D2, darkHex: 0x24361F),
             textPrimary: textPrimary, textSecondary: textSecondary,
-            accent: Color(lightHex: 0x1FA81F, darkHex: 0x4CE44C),
-            gridLine: gridLine, bgLightHex: 0xFFFFFF, bgDarkHex: 0x060A06,
-            accentLightHex: 0x1FA81F, accentDarkHex: 0x4CE44C)
+            accent: Color(lightHex: 0x147514, darkHex: 0x56E856),
+            accentFill: Color(lightHex: 0x147514, darkHex: 0x187A18),
+            gridLine: gridLine, bgLightHex: 0xF9FCF9, bgDarkHex: 0x060A06,
+            accentLightHex: 0x147514, accentDarkHex: 0x56E856)
     ]
 }
 
@@ -144,10 +158,17 @@ extension Color {
                   opacity: opacity)
     }
 
-    /// An adaptive color: `lightHex` in light appearance, `darkHex` in dark.
-    init(lightHex: UInt32, darkHex: UInt32) {
+    /// An adaptive color: `lightHex` in light appearance, `darkHex` in dark,
+    /// with optional Increased Contrast variants (`color.md › Best practices`).
+    init(lightHex: UInt32, darkHex: UInt32,
+         highContrastLightHex: UInt32? = nil, highContrastDarkHex: UInt32? = nil) {
         self.init(nsColor: NSColor(name: nil) { appearance in
-            NSColor(hex: appearance.isDark ? darkHex : lightHex)
+            let highContrast = appearance.isHighContrast
+            if appearance.isDark {
+                return NSColor(hex: highContrast ? (highContrastDarkHex ?? darkHex) : darkHex)
+            } else {
+                return NSColor(hex: highContrast ? (highContrastLightHex ?? lightHex) : lightHex)
+            }
         })
     }
 }
@@ -163,6 +184,12 @@ extension NSColor {
 
 extension NSAppearance {
     var isDark: Bool {
-        bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        bestMatch(from: [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua])
+            .map { $0 == .darkAqua || $0 == .accessibilityHighContrastDarkAqua } ?? false
+    }
+
+    var isHighContrast: Bool {
+        bestMatch(from: [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua])
+            .map { $0 == .accessibilityHighContrastAqua || $0 == .accessibilityHighContrastDarkAqua } ?? false
     }
 }

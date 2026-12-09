@@ -50,7 +50,7 @@ struct ShellCommands: Commands {
             Button(ui?.leftSidebarVisible == true ? "Hide Sidebar" : "Show Sidebar") {
                 ui?.leftSidebarVisible.toggle()
             }
-            .keyboardShortcut("s", modifiers: [.control, .command])
+            .keyboardShortcut("s", modifiers: [.option, .command])
             .disabled(ui == nil)
 
             Button(ui?.rightSidebarVisible == true ? "Hide Inspector" : "Show Inspector") {
@@ -60,16 +60,15 @@ struct ShellCommands: Commands {
             .disabled(ui == nil)
         }
 
-        // Theme quick-switch, ⌘1…⌘6 in `ThemeID` declaration order. Toggles
-        // render the current theme with a checkmark; turning one on selects it
-        // (turning the active one off is ignored, so it stays checked).
-        CommandMenu("Themes") {
-            ForEach(ThemeSwatch.all) { swatch in
-                Toggle(swatch.name, isOn: Binding(
-                    get: { theme.id == swatch.themeID },
-                    set: { if $0 { theme.id = swatch.themeID } }
-                ))
-                .keyboardShortcut(themeShortcut(swatch.themeID))
+        // Move Theme switching under View menu without hijacking ⌘1–⌘6 (`the-menu-bar.md`).
+        CommandGroup(after: .toolbar) {
+            Menu("Theme") {
+                ForEach(ThemeSwatch.all) { swatch in
+                    Toggle(swatch.name, isOn: Binding(
+                        get: { theme.id == swatch.themeID },
+                        set: { if $0 { theme.id = swatch.themeID } }
+                    ))
+                }
             }
         }
 

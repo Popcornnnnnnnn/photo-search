@@ -11,14 +11,12 @@ private let sidebarTintOpacity: Double = 0.7
 /// `SidebarInspector`). Used for both the left and right columns.
 struct SidebarTint: View {
     @Environment(ThemeStore.self) private var theme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.reduceTransparencyOverride) private var reduceTransparencyOverride
+    @Environment(\.effectiveReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        theme.background.opacity(GlassA11y.sidebarOpacity(
-            sidebarTintOpacity,
-            reduceTransparency: GlassA11y.effective(system: reduceTransparency,
-                                                    override: reduceTransparencyOverride)))
+        // Distinct tonal separation from the main gallery canvas (`theme.background`),
+        // honoring Reduce Transparency with a solid surface.
+        theme.panel.opacity(reduceTransparency ? 1.0 : 0.94)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -87,8 +85,6 @@ struct SidebarThemes: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(HoverButtonStyle(horizontalPadding: 0, verticalPadding: 0, cornerRadius: Radius.row))
-        .focusEffectDisabled()
-        .pointerStyle(.link)
         .accessibilityLabel(swatch.name)
         .accessibilityHint("Switches the theme")
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -144,6 +140,7 @@ struct ResizableColumnDivider: View {
     @Environment(ThemeStore.self) private var theme
     @Bindable var ui: UIState
 
+    @Environment(\.effectiveReduceMotion) private var reduceMotion
     /// Which side the resized sidebar sits on, so a rightward drag grows the left
     /// sidebar but shrinks the right one.
     let edge: HorizontalEdge
@@ -204,6 +201,6 @@ struct ResizableColumnDivider: View {
                 }
                 .onEnded { _ in dragStartWidth = nil }
         )
-        .animation(.easeInOut(duration: 0.12), value: active)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: active)
     }
 }
