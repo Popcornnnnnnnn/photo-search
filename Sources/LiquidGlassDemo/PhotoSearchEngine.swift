@@ -1,6 +1,9 @@
 import Foundation
 import Accelerate
+import Darwin
 import GRDB
+import os
+import Synchronization
 
 /// Native port of the backend's hybrid retrieval (`backend/photo_search/search.py`).
 ///
@@ -29,6 +32,7 @@ enum PhotoSearchEngine {
     private static let videoEmbeddingNamespace = "video-retrieval-v1"
     private static let videoEmbeddingPrompt = "official-wrapper-393e2978:video-summary-v1"
     private static let embeddingDimensions = 2048
+    private static let visualRefinementMargin: Float = 1e-4
 
     static func search(
         query: String,
@@ -54,19 +58,32 @@ enum PhotoSearchEngine {
                let ftsQuery,
                cache.storage.object(forKey: databasePath as NSString)?.revision != revision,
                try databaseHasFTS(db) {
+                let ftsLoaded: (documents: [Document], textArena: [UInt8])?
                 do {
-                    let documents = try loadDocumentsFTS(
+                    ftsLoaded = try loadDocumentsFTS(
                         db, ftsQuery: ftsQuery, section: section, interval: interval
                     )
+                } catch is DatabaseError {
+                    // Fall back cleanly to snapshot scan if FTS5 rejects a query.
+                    ftsLoaded = nil
+                }
+                if let (documents, textArena) = ftsLoaded {
                     let stats = try loadStats(db)
                     let lexical = try lexicalMatches(
-                        documents: documents, query: trimmed, queryLower: queryLower,
-                        terms: terms, identifiers: identifiers
+                        documents: documents,
+                        textArena: textArena,
+                        query: trimmed,
+                        queryLower: queryLower,
+                        terms: terms,
+                        identifiers: identifiers
                     )
-                    let documentsByID = Dictionary(
-                        documents.map { ($0.assetID, $0) }, uniquingKeysWith: { first, _ in first }
-                    )
-                    return finalizeOutput(
+                    var documentsByID: [String: Document] = [:]
+                    documentsByID.reserveCapacity(documents.count)
+                    for doc in documents where documentsByID[doc.assetID] == nil {
+                        documentsByID[doc.assetID] = doc
+                    }
+                    return try finalizeOutput(
+                        db: db,
                         lexical: lexical,
                         ranked: [],
                         visualSearchRan: false,
@@ -75,8 +92,6 @@ enum PhotoSearchEngine {
                         limit: limit,
                         revision: revision
                     )
-                } catch is DatabaseError {
-                    // Fall back cleanly to snapshot scan if FTS5 rejects a query.
                 }
             }
 
@@ -84,9 +99,6 @@ enum PhotoSearchEngine {
                                               needsVectors: queryVector != nil)
             let stats = snapshot.stats
             let needsFilter = section.assetType != nil || interval != nil
-            let documents: [Document] = needsFilter
-                ? snapshot.documents.filter { matchesFilter($0, section: section, interval: interval) }
-                : snapshot.documents
 
             let lexicalDocuments: [Document]
             if let ftsQuery, snapshot.hasFTS,
@@ -103,13 +115,19 @@ enum PhotoSearchEngine {
                           !needsFilter || matchesFilter(doc, section: section, interval: interval) else { return nil }
                     return doc
                 }
+            } else if needsFilter {
+                lexicalDocuments = snapshot.documents.filter { matchesFilter($0, section: section, interval: interval) }
             } else {
-                lexicalDocuments = documents
+                lexicalDocuments = snapshot.documents
             }
 
             let lexical = try lexicalMatches(
-                documents: lexicalDocuments, query: trimmed, queryLower: queryLower,
-                terms: terms, identifiers: identifiers
+                documents: lexicalDocuments,
+                textArena: snapshot.textArena,
+                query: trimmed,
+                queryLower: queryLower,
+                terms: terms,
+                identifiers: identifiers
             )
             let supportedTextIDs = Set(
                 lexical.filter { $0.textCoverage >= minVisualTextCoverage }.map(\.document.assetID)
@@ -117,43 +135,21 @@ enum PhotoSearchEngine {
 
             var ranked: [VisualMatch] = []
             var visualSearchRan = false
-            if let queryVector, !queryVector.isEmpty {
-                let vectors: [Embedding]
-                if !needsFilter && identifiers.isEmpty {
-                    vectors = snapshot.embeddings ?? []
-                } else {
-                    let documentsByID = needsFilter
-                        ? Dictionary(documents.map { ($0.assetID, $0) }, uniquingKeysWith: { first, _ in first })
-                        : snapshot.documentsByID
-                    vectors = (snapshot.embeddings ?? []).filter { candidate in
-                        guard let doc = documentsByID[candidate.assetID] else { return false }
-                        return identifiers.allSatisfy { doc.searchTextLower.contains($0) }
-                    }
-                }
-                visualSearchRan = !vectors.isEmpty
-                if visualSearchRan {
-                    let vector = normalizedVector(queryVector.map(Double.init))
-                    var workspace = [Double](repeating: 0, count: vector.count)
-                    ranked = try vectors.enumerated().compactMap { index, candidate in
-                        if index.isMultiple(of: 64) { try Task.checkCancellation() }
-                        // Partial text evidence can support an image synonym match.
-                        // Without it, require a stronger signal than the base gate.
-                        let minimumSimilarity = supportedTextIDs.contains(candidate.assetID)
-                            ? candidate.minimumSimilarity
-                            : max(candidate.minimumSimilarity, minUncorroboratedVisualSimilarity)
-                        guard let similarity = cosine(vector, candidate, workspace: &workspace),
-                              similarity >= minimumSimilarity else { return nil }
-                        return VisualMatch(assetID: candidate.assetID, similarity: similarity)
-                    }
-                    ranked.sort { lhs, rhs in
-                        lhs.similarity == rhs.similarity
-                            ? lhs.assetID < rhs.assetID
-                            : lhs.similarity > rhs.similarity
-                    }
-                }
+            if let queryVector, !queryVector.isEmpty, let matrix = snapshot.embeddings {
+                (ranked, visualSearchRan) = try rankVisualMatches(
+                    queryVector: queryVector,
+                    matrix: matrix,
+                    snapshot: snapshot,
+                    needsFilter: needsFilter,
+                    section: section,
+                    interval: interval,
+                    identifiers: identifiers,
+                    supportedTextIDs: supportedTextIDs
+                )
             }
 
-            return finalizeOutput(
+            return try finalizeOutput(
+                db: db,
                 lexical: lexical,
                 ranked: ranked,
                 visualSearchRan: visualSearchRan,
@@ -173,6 +169,7 @@ enum PhotoSearchEngine {
     }
 
     private static func finalizeOutput(
+        db: Database,
         lexical: [Match],
         ranked: [VisualMatch],
         visualSearchRan: Bool,
@@ -180,7 +177,7 @@ enum PhotoSearchEngine {
         stats: PhotoLibraryStats,
         limit: Int,
         revision: String
-    ) -> PhotoSearchDatabase.Output {
+    ) throws -> PhotoSearchDatabase.Output {
         let strongTextIDs = Set(
             lexical.filter { $0.textCoverage >= minTextCoverage }.map(\.document.assetID)
         )
@@ -199,8 +196,10 @@ enum PhotoSearchEngine {
         }
 
         let limited = Array(ordered.prefix(limit))
+        let winnerIDs = limited.compactMap { documentsByID[$0.assetID] != nil ? $0.assetID : nil }
+        let hydrated = try loadHydratedPhotos(db, for: winnerIDs)
         let photos = limited.compactMap { result -> IndexedPhoto? in
-            guard var photo = documentsByID[result.assetID]?.photo else { return nil }
+            guard documentsByID[result.assetID] != nil, var photo = hydrated[result.assetID] else { return nil }
             photo.matchEvidence = PhotoMatchEvidence(textMatched: result.textCoverage > 0,
                                                       visualMatched: result.visualSimilarity != nil,
                                                       isVideo: photo.isVideo)
@@ -228,46 +227,19 @@ enum PhotoSearchEngine {
         case possible
     }
 
-    struct Match {
+    struct Match: Sendable {
         let document: Document
         let score: Double
         let matchedTerms: [String]
         let textCoverage: Double
     }
 
-    struct Document {
+    struct Document: Sendable {
         let assetID: String
         let assetType: String
-        let shortCaption: String
-        let searchText: String
-        let thumbnailPath: String
-        let filePath: String
-        let filename: String
         let capturedAt: String?
-        let width: Int?
-        let height: Int?
-        let annotationModel: String?
-        let annotationJSON: String?
-        var durationSeconds: Double? = nil
-        var searchTextLower: String = ""
-        var searchBytes = Data()
-
-        var photo: IndexedPhoto {
-            IndexedPhoto(
-                id: assetID,
-                thumbnailPath: thumbnailPath,
-                filePath: filePath,
-                filename: filename,
-                capturedAt: capturedAt,
-                width: width,
-                height: height,
-                assetType: assetType,
-                shortCaption: shortCaption,
-                model: annotationModel,
-                annotation: PhotoAnnotation.decode(annotationJSON),
-                durationSeconds: durationSeconds
-            )
-        }
+        let textOffset: Int
+        let textLength: Int
     }
 
     // MARK: - Copy
@@ -299,9 +271,21 @@ enum PhotoSearchEngine {
         }
     }
 
-    // MARK: - Visual recall
+    // MARK: - Lexical matching
 
-    private struct ByteAhoCorasick {
+    private final class CancellationFlag: Sendable {
+        private let flag = Atomic<Bool>(false)
+
+        func isSet() -> Bool {
+            flag.load(ordering: .relaxed)
+        }
+
+        func cancel() {
+            flag.store(true, ordering: .relaxed)
+        }
+    }
+
+    private struct ByteAhoCorasick: Sendable {
         let stateCount: Int
         let trans: [Int32]
         let outStart: [Int32]
@@ -389,14 +373,55 @@ enum PhotoSearchEngine {
         }
     }
 
+    private struct PackedPatterns: Sendable {
+        let arena: [UInt8]
+        let offsets: [Int]
+        let lengths: [Int]
+
+        init(patterns: [[UInt8]]) {
+            var arena: [UInt8] = []
+            var offsets: [Int] = []
+            var lengths: [Int] = []
+            let totalBytes = patterns.reduce(0) { $0 + $1.count }
+            arena.reserveCapacity(totalBytes)
+            offsets.reserveCapacity(patterns.count)
+            lengths.reserveCapacity(patterns.count)
+            for pattern in patterns {
+                offsets.append(arena.count)
+                lengths.append(pattern.count)
+                arena.append(contentsOf: pattern)
+            }
+            self.arena = arena
+            self.offsets = offsets
+            self.lengths = lengths
+        }
+    }
+
+    private struct LexicalPlan: Sendable {
+        let query: String
+        let terms: [String]
+        let coverage: Coverage
+        let patCount: Int
+        let isIdentFlag: [Bool]
+        let identPIDs: [Int]
+        let queryPID: Int?
+        let termPIDs: [Int?]
+        let coverageSmallPIDs: [(Int, UInt64)]
+        let ac: ByteAhoCorasick?
+        let packed: PackedPatterns?
+    }
+
     private static func lexicalMatches(
         documents: [Document],
+        textArena: [UInt8],
         query: String,
         queryLower: String,
         terms: [String],
         identifiers: [String]
     ) throws -> [Match] {
-        var matches: [Match] = []
+        guard !documents.isEmpty else { return [] }
+        try Task.checkCancellation()
+
         let coverage = Coverage(query: query)
         let queryBytes = Array(queryLower.utf8)
         let termByteArrays = terms.map { Array($0.utf8) }
@@ -405,149 +430,109 @@ enum PhotoSearchEngine {
         var uniquePatterns: [[UInt8]] = []
         var patIndexByBytes: [[UInt8]: Int] = [:]
         var isIdentFlag: [Bool] = []
+        var identPIDs: [Int] = []
 
         func intern(_ bytes: [UInt8], isIdent: Bool) -> Int {
             if let existing = patIndexByBytes[bytes] {
-                if isIdent { isIdentFlag[existing] = true }
+                if isIdent && !isIdentFlag[existing] {
+                    isIdentFlag[existing] = true
+                    identPIDs.append(existing)
+                }
                 return existing
             }
             let pid = uniquePatterns.count
             uniquePatterns.append(bytes)
             patIndexByBytes[bytes] = pid
             isIdentFlag.append(isIdent)
+            if isIdent {
+                identPIDs.append(pid)
+            }
             return pid
         }
 
-        var uniqueIdentCount = 0
         for ident in identifierByteArrays where !ident.isEmpty {
-            let prevCount = uniquePatterns.count
             _ = intern(ident, isIdent: true)
-            if uniquePatterns.count > prevCount {
-                uniqueIdentCount += 1
-            }
         }
         let queryPID: Int? = queryBytes.isEmpty ? nil : intern(queryBytes, isIdent: false)
         let termPIDs: [Int?] = termByteArrays.map { $0.isEmpty ? nil : intern($0, isIdent: false) }
 
-        if documents.count > 16, let ac = ByteAhoCorasick(patterns: uniquePatterns) {
-            let patCount = uniquePatterns.count
-            var seen = [UInt32](repeating: 0, count: patCount)
-            var epoch: UInt32 = 0
+        // Intern small coverage terms into the same pattern table so matching documents
+        // compute textCoverage directly from recorded hits without rescanning bytes.
+        var coverageSmallPIDs: [(Int, UInt64)] = []
+        if coverage.posCount > 0 && coverage.posMask != 0 {
+            coverageSmallPIDs.reserveCapacity(coverage.smallTerms.count)
+            for (_, bytes, spanMask) in coverage.smallTerms where !bytes.isEmpty {
+                let pid = intern(bytes, isIdent: false)
+                coverageSmallPIDs.append((pid, spanMask))
+            }
+        }
 
-            try ac.trans.withUnsafeBufferPointer { transBuf in
-                try ac.outStart.withUnsafeBufferPointer { outStartBuf in
-                    try ac.outEnd.withUnsafeBufferPointer { outEndBuf in
-                        try ac.outList.withUnsafeBufferPointer { outListBuf in
-                            try isIdentFlag.withUnsafeBufferPointer { identBuf in
-                                try seen.withUnsafeMutableBufferPointer { seenBuf in
-                                    let transBase = transBuf.baseAddress!
-                                    let outStartBase = outStartBuf.baseAddress!
-                                    let outEndBase = outEndBuf.baseAddress!
-                                    let outListBase = outListBuf.baseAddress
-                                    let identBase = identBuf.baseAddress!
-                                    let seenBase = seenBuf.baseAddress!
+        // For <= 4 unique patterns, ARM64 SIMD memmem avoids L1-thrashing DFA tables.
+        let useAhoCorasick = uniquePatterns.count > 4 && documents.count > 16
+        let ac: ByteAhoCorasick? = useAhoCorasick ? ByteAhoCorasick(patterns: uniquePatterns) : nil
+        let packed: PackedPatterns? = ac == nil ? PackedPatterns(patterns: uniquePatterns) : nil
 
-                                    for (docIndex, document) in documents.enumerated() {
-                                        if docIndex.isMultiple(of: 64) { try Task.checkCancellation() }
-                                        epoch &+= 1
-                                        if epoch == 0 {
-                                            seenBuf.initialize(repeating: 0)
-                                            epoch = 1
-                                        }
-                                        let curEpoch = epoch
-                                        var hitCount = 0
-                                        var identHits = 0
+        let plan = LexicalPlan(
+            query: query,
+            terms: terms,
+            coverage: coverage,
+            patCount: uniquePatterns.count,
+            isIdentFlag: isIdentFlag,
+            identPIDs: identPIDs,
+            queryPID: queryPID,
+            termPIDs: termPIDs,
+            coverageSmallPIDs: coverageSmallPIDs,
+            ac: ac,
+            packed: packed
+        )
 
-                                        document.searchBytes.withUnsafeBytes { rawBuf in
-                                            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
-                                            let count = rawBuf.count
-                                            var state = 0
-                                            for offset in 0..<count {
-                                                state = Int(transBase[state &* 256 &+ Int(base[offset])])
-                                                let s = Int(outStartBase[state])
-                                                let e = Int(outEndBase[state])
-                                                if s < e, let listPtr = outListBase {
-                                                    for outIdx in s..<e {
-                                                        let pid = Int(listPtr[outIdx])
-                                                        if seenBase[pid] != curEpoch {
-                                                            seenBase[pid] = curEpoch
-                                                            hitCount += 1
-                                                            if identBase[pid] {
-                                                                identHits += 1
-                                                            }
-                                                            if hitCount == patCount {
-                                                                return
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+        let cancellation = CancellationFlag()
+        var matches: [Match] = []
 
-                                        guard identHits == uniqueIdentCount else { continue }
-                                        var score = 0.0
-                                        var matched: [String] = []
-                                        if let qid = queryPID, seenBase[qid] == curEpoch {
-                                            score += 12.0
-                                            matched.append(query)
-                                        }
-                                        for (tIdx, term) in terms.enumerated() {
-                                            let hit = termPIDs[tIdx].map { seenBase[$0] == curEpoch } ?? true
-                                            if hit {
-                                                score += max(1.0, 5.0 - Double(tIdx) * 0.15)
-                                                matched.append(term)
-                                            }
-                                        }
-                                        guard score > 0 else { continue }
-                                        matches.append(
-                                            Match(
-                                                document: document,
-                                                // Python rounds to three decimals before sorting, so terms that
-                                                // sum to the same value stay tied and fall back to capture date.
-                                                score: (score * 1000).rounded(.toNearestOrEven) / 1000,
-                                                matchedTerms: deduped(matched),
-                                                textCoverage: coverage.value(in: document.searchTextLower, bytes: document.searchBytes)
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                        }
+        if documents.count >= 512 {
+            let chunkCount = min(8, max(1, ProcessInfo.processInfo.activeProcessorCount))
+            let resultsLock = OSAllocatedUnfairLock(initialState: [[Match]](repeating: [], count: chunkCount))
+            DispatchQueue.concurrentPerform(iterations: chunkCount) { chunkIndex in
+                let start = (chunkIndex * documents.count) / chunkCount
+                let end = ((chunkIndex + 1) * documents.count) / chunkCount
+                guard start < end else { return }
+                let localMatches = scoreLexicalChunk(
+                    documents: documents,
+                    range: start..<end,
+                    textArena: textArena,
+                    plan: plan,
+                    cancellation: cancellation
+                )
+                if !localMatches.isEmpty {
+                    resultsLock.withLock { results in
+                        results[chunkIndex] = localMatches
                     }
                 }
             }
+            try Task.checkCancellation()
+            if cancellation.isSet() {
+                throw CancellationError()
+            }
+            let chunkResults = resultsLock.withLock { $0 }
+            let total = chunkResults.reduce(0) { $0 + $1.count }
+            matches.reserveCapacity(total)
+            for chunk in chunkResults {
+                matches.append(contentsOf: chunk)
+            }
         } else {
-            let queryData = Data(queryBytes)
-            let termData = termByteArrays.map { Data($0) }
-            let identifierData = identifierByteArrays.map { Data($0) }
-            for (index, document) in documents.enumerated() {
-                if index.isMultiple(of: 64) { try Task.checkCancellation() }
-                let text = document.searchTextLower
-                let bytes = document.searchBytes
-                guard identifierData.allSatisfy({ $0.isEmpty || bytes.range(of: $0) != nil }) else { continue }
-                var score = 0.0
-                var matched: [String] = []
-                if !queryData.isEmpty && bytes.range(of: queryData) != nil {
-                    score += 12.0
-                    matched.append(query)
-                }
-                for (tIdx, term) in terms.enumerated() where termData[tIdx].isEmpty || bytes.range(of: termData[tIdx]) != nil {
-                    score += max(1.0, 5.0 - Double(tIdx) * 0.15)
-                    matched.append(term)
-                }
-                guard score > 0 else { continue }
-                matches.append(
-                    Match(
-                        document: document,
-                        // Python rounds to three decimals before sorting, so terms that
-                        // sum to the same value stay tied and fall back to capture date.
-                        score: (score * 1000).rounded(.toNearestOrEven) / 1000,
-                        matchedTerms: deduped(matched),
-                        textCoverage: coverage.value(in: text, bytes: bytes)
-                    )
-                )
+            matches = scoreLexicalChunk(
+                documents: documents,
+                range: 0..<documents.count,
+                textArena: textArena,
+                plan: plan,
+                cancellation: cancellation
+            )
+            try Task.checkCancellation()
+            if cancellation.isSet() {
+                throw CancellationError()
             }
         }
+
         // Score first, then newest capture, then asset id: the composite order
         // Python gets from two stable sorts.
         matches.sort { lhs, rhs in
@@ -560,6 +545,251 @@ enum PhotoSearchEngine {
         return matches
     }
 
+    private static func scoreLexicalChunk(
+        documents: [Document],
+        range: Range<Int>,
+        textArena: [UInt8],
+        plan: LexicalPlan,
+        cancellation: CancellationFlag
+    ) -> [Match] {
+        var matches: [Match] = []
+        let patCount = plan.patCount
+        let coverage = plan.coverage
+
+        if let ac = plan.ac {
+            let uniqueIdentCount = plan.identPIDs.count
+            var seen = [UInt32](repeating: 0, count: patCount)
+            var epoch: UInt32 = 0
+
+            textArena.withUnsafeBufferPointer { arenaBuf in
+                let arenaBase = arenaBuf.baseAddress
+                ac.trans.withUnsafeBufferPointer { transBuf in
+                    ac.outStart.withUnsafeBufferPointer { outStartBuf in
+                        ac.outEnd.withUnsafeBufferPointer { outEndBuf in
+                            ac.outList.withUnsafeBufferPointer { outListBuf in
+                                plan.isIdentFlag.withUnsafeBufferPointer { identBuf in
+                                    seen.withUnsafeMutableBufferPointer { seenBuf in
+                                        let transBase = transBuf.baseAddress!
+                                        let outStartBase = outStartBuf.baseAddress!
+                                        let outEndBase = outEndBuf.baseAddress!
+                                        let outListBase = outListBuf.baseAddress
+                                        let identBase = identBuf.baseAddress!
+                                        let seenBase = seenBuf.baseAddress!
+
+                                        for docIndex in range {
+                                            if (docIndex - range.lowerBound).isMultiple(of: 64) {
+                                                if cancellation.isSet() { return }
+                                                if Task.isCancelled {
+                                                    cancellation.cancel()
+                                                    return
+                                                }
+                                            }
+                                            let document = documents[docIndex]
+                                            epoch &+= 1
+                                            if epoch == 0 {
+                                                seenBuf.initialize(repeating: 0)
+                                                epoch = 1
+                                            }
+                                            let curEpoch = epoch
+                                            var hitCount = 0
+                                            var identHits = 0
+                                            let docLength = document.textLength
+                                            let docBase = arenaBase.map { $0 + document.textOffset }
+
+                                            if let docBase, docLength > 0 {
+                                                var state = 0
+                                                scan: for offset in 0..<docLength {
+                                                    state = Int(transBase[state &* 256 &+ Int(docBase[offset])])
+                                                    let s = Int(outStartBase[state])
+                                                    let e = Int(outEndBase[state])
+                                                    if s < e, let listPtr = outListBase {
+                                                        for outIdx in s..<e {
+                                                            let pid = Int(listPtr[outIdx])
+                                                            if seenBase[pid] != curEpoch {
+                                                                seenBase[pid] = curEpoch
+                                                                hitCount += 1
+                                                                if identBase[pid] {
+                                                                    identHits += 1
+                                                                }
+                                                                if hitCount == patCount {
+                                                                    break scan
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            guard identHits == uniqueIdentCount else { continue }
+                                            var score = 0.0
+                                            var matched: [String] = []
+                                            if let qid = plan.queryPID, seenBase[qid] == curEpoch {
+                                                score += 12.0
+                                                matched.append(plan.query)
+                                            }
+                                            for (tIdx, term) in plan.terms.enumerated() {
+                                                let hit = plan.termPIDs[tIdx].map { seenBase[$0] == curEpoch } ?? true
+                                                if hit {
+                                                    score += max(1.0, 5.0 - Double(tIdx) * 0.15)
+                                                    matched.append(term)
+                                                }
+                                            }
+                                            guard score > 0 else { continue }
+
+                                            let textCoverage: Double
+                                            if coverage.posCount == 0 {
+                                                let qHit = plan.queryPID.map { seenBase[$0] == curEpoch } ?? false
+                                                textCoverage = qHit ? 1.0 : 0.0
+                                            } else if coverage.posMask != 0 {
+                                                var hitMask: UInt64 = 0
+                                                for (pid, spanMask) in plan.coverageSmallPIDs where seenBase[pid] == curEpoch {
+                                                    hitMask |= spanMask
+                                                    if hitMask == coverage.posMask { break }
+                                                }
+                                                textCoverage = hitMask == coverage.posMask
+                                                    ? 1.0
+                                                    : Double(hitMask.nonzeroBitCount) / Double(coverage.posCount)
+                                            } else {
+                                                textCoverage = coverage.value(inSlice: docBase, count: docLength)
+                                            }
+
+                                            matches.append(
+                                                Match(
+                                                    document: document,
+                                                    // Python rounds to three decimals before sorting, so terms that
+                                                    // sum to the same value stay tied and fall back to capture date.
+                                                    score: (score * 1000).rounded(.toNearestOrEven) / 1000,
+                                                    matchedTerms: deduped(matched),
+                                                    textCoverage: textCoverage
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let packed = plan.packed {
+            var checkedEpoch = [UInt32](repeating: 0, count: patCount)
+            var hitEpoch = [UInt32](repeating: 0, count: patCount)
+            var epoch: UInt32 = 0
+
+            textArena.withUnsafeBufferPointer { arenaBuf in
+                let arenaBase = arenaBuf.baseAddress
+                packed.arena.withUnsafeBufferPointer { patArenaBuf in
+                    let patArenaBase = patArenaBuf.baseAddress
+                    packed.offsets.withUnsafeBufferPointer { patOffsetsBuf in
+                        packed.lengths.withUnsafeBufferPointer { patLengthsBuf in
+                            checkedEpoch.withUnsafeMutableBufferPointer { checkedBuf in
+                                hitEpoch.withUnsafeMutableBufferPointer { hitBuf in
+                                    let patOffsetsBase = patOffsetsBuf.baseAddress
+                                    let patLengthsBase = patLengthsBuf.baseAddress
+                                    let checkedBase = checkedBuf.baseAddress
+                                    let hitBase = hitBuf.baseAddress
+
+                                    docLoop: for docIndex in range {
+                                        if (docIndex - range.lowerBound).isMultiple(of: 64) {
+                                            if cancellation.isSet() { return }
+                                            if Task.isCancelled {
+                                                cancellation.cancel()
+                                                return
+                                            }
+                                        }
+                                        let document = documents[docIndex]
+                                        let docLength = document.textLength
+                                        let docBase = arenaBase.map { $0 + document.textOffset }
+
+                                        epoch &+= 1
+                                        if epoch == 0 {
+                                            checkedBuf.initialize(repeating: 0)
+                                            hitBuf.initialize(repeating: 0)
+                                            epoch = 1
+                                        }
+                                        let curEpoch = epoch
+
+                                        @inline(__always)
+                                        func isHit(_ pid: Int) -> Bool {
+                                            guard let checkedBase, let hitBase else { return false }
+                                            if checkedBase[pid] == curEpoch {
+                                                return hitBase[pid] == curEpoch
+                                            }
+                                            checkedBase[pid] = curEpoch
+                                            guard let docBase,
+                                                  let patArenaBase,
+                                                  let patOffsetsBase,
+                                                  let patLengthsBase else { return false }
+                                            let patLen = patLengthsBase[pid]
+                                            guard docLength >= patLen else { return false }
+                                            let found = memmem(
+                                                docBase, docLength,
+                                                patArenaBase + patOffsetsBase[pid], patLen
+                                            ) != nil
+                                            if found {
+                                                hitBase[pid] = curEpoch
+                                            }
+                                            return found
+                                        }
+
+                                        for pid in plan.identPIDs {
+                                            guard isHit(pid) else { continue docLoop }
+                                        }
+                                        var score = 0.0
+                                        var matched: [String] = []
+                                        if let qid = plan.queryPID, isHit(qid) {
+                                            score += 12.0
+                                            matched.append(plan.query)
+                                        }
+                                        for (tIdx, term) in plan.terms.enumerated() {
+                                            let hit = plan.termPIDs[tIdx].map(isHit) ?? true
+                                            if hit {
+                                                score += max(1.0, 5.0 - Double(tIdx) * 0.15)
+                                                matched.append(term)
+                                            }
+                                        }
+                                        guard score > 0 else { continue }
+
+                                        let textCoverage: Double
+                                        if coverage.posCount == 0 {
+                                            let qHit = plan.queryPID.map(isHit) ?? false
+                                            textCoverage = qHit ? 1.0 : 0.0
+                                        } else if coverage.posMask != 0 {
+                                            var hitMask: UInt64 = 0
+                                            for (pid, spanMask) in plan.coverageSmallPIDs where isHit(pid) {
+                                                hitMask |= spanMask
+                                                if hitMask == coverage.posMask { break }
+                                            }
+                                            textCoverage = hitMask == coverage.posMask
+                                                ? 1.0
+                                                : Double(hitMask.nonzeroBitCount) / Double(coverage.posCount)
+                                        } else {
+                                            textCoverage = coverage.value(inSlice: docBase, count: docLength)
+                                        }
+
+                                        matches.append(
+                                            Match(
+                                                document: document,
+                                                // Python rounds to three decimals before sorting, so terms that
+                                                // sum to the same value stay tied and fall back to capture date.
+                                                score: (score * 1000).rounded(.toNearestOrEven) / 1000,
+                                                matchedTerms: deduped(matched),
+                                                textCoverage: textCoverage
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return matches
+    }
+
+    // MARK: - Visual recall
+
     struct VisualMatch {
         let assetID: String
         let similarity: Double
@@ -571,11 +801,11 @@ enum PhotoSearchEngine {
         let visualSimilarity: Double?
     }
 
-    private struct Embedding {
-        let assetID: String
-        let vector: [Float]
-        let length: Double
-        let minimumSimilarity: Double
+    private struct EmbeddingMatrix {
+        let assetIDs: [String]
+        let minimumSimilarities: [Float]
+        let normalizedVectors: [Float]
+        let count: Int
     }
 
     private struct Fused {
@@ -588,32 +818,32 @@ enum PhotoSearchEngine {
     private final class Snapshot: NSObject {
         let revision: String
         let documents: [Document]
+        let textArena: [UInt8]
         let documentsByID: [String: Document]
         let hasFTS: Bool
         let stats: PhotoLibraryStats
-        let embeddings: [Embedding]?
+        let embeddings: EmbeddingMatrix?
         init(
             revision: String,
             documents: [Document],
+            textArena: [UInt8],
             documentsByID: [String: Document],
             hasFTS: Bool,
             stats: PhotoLibraryStats,
-            embeddings: [Embedding]?
+            embeddings: EmbeddingMatrix?
         ) {
             self.revision = revision
             self.documents = documents
+            self.textArena = textArena
             self.documentsByID = documentsByID
             self.hasFTS = hasFTS
             self.stats = stats
             self.embeddings = embeddings
         }
         var cost: Int {
-            let docsCost = documents.reduce(0) { (total: Int, doc: Document) -> Int in
-                let annotationBytes = doc.annotationJSON?.utf8.count ?? 0
-                return total + (doc.searchText.utf8.count * 3) + annotationBytes + 512
-            }
-            let embeddingsCost = embeddings?.reduce(0) { (total: Int, item: Embedding) -> Int in
-                total + (item.vector.count * 4) + 128
+            let docsCost = textArena.count + (documents.count * 128)
+            let embeddingsCost = embeddings.map { matrix in
+                (matrix.normalizedVectors.count * MemoryLayout<Float>.size) + (matrix.count * 128)
             } ?? 0
             return docsCost + embeddingsCost
         }
@@ -637,16 +867,29 @@ enum PhotoSearchEngine {
         let existing = cache.storage.object(forKey: path as NSString)
         let current = existing?.revision == revision ? existing : nil
         if let current, !needsVectors || current.embeddings != nil { return current }
-        let documents = try current?.documents ?? loadDocuments(db, section: .all)
-        let documentsByID = current?.documentsByID ?? Dictionary(
-            documents.map { ($0.assetID, $0) }, uniquingKeysWith: { first, _ in first }
-        )
-        let hasFTS = try current?.hasFTS ?? databaseHasFTS(db)
         let stats = try current?.stats ?? loadStats(db)
-        let embeddings = try needsVectors ? loadEmbeddings(db) : nil
+        let documents: [Document]
+        let textArena: [UInt8]
+        let documentsByID: [String: Document]
+        if let current {
+            documents = current.documents
+            textArena = current.textArena
+            documentsByID = current.documentsByID
+        } else {
+            (documents, textArena) = try loadDocuments(db, expectedCount: stats.total)
+            var map: [String: Document] = [:]
+            map.reserveCapacity(documents.count)
+            for doc in documents where map[doc.assetID] == nil {
+                map[doc.assetID] = doc
+            }
+            documentsByID = map
+        }
+        let hasFTS = try current?.hasFTS ?? databaseHasFTS(db)
+        let embeddings = try needsVectors ? loadEmbeddings(db, expectedCount: stats.total) : nil
         let snapshot = Snapshot(
             revision: revision,
             documents: documents,
+            textArena: textArena,
             documentsByID: documentsByID,
             hasFTS: hasFTS,
             stats: stats,
@@ -656,62 +899,213 @@ enum PhotoSearchEngine {
         return snapshot
     }
 
-    private static func loadEmbeddings(_ db: Database) throws -> [Embedding] {
-        let rows = try Row.fetchAll(db, sql: """
-            SELECT e.asset_id, e.vector, e.model, e.model_revision, e.prompt_version, e.dimensions, e.namespace
+    private static func loadEmbeddings(_ db: Database, expectedCount: Int) throws -> EmbeddingMatrix {
+        let cursor = try Row.fetchCursor(db, sql: """
+            SELECT e.asset_id, e.vector, e.namespace
             FROM embeddings e JOIN assets a ON a.id = e.asset_id
-            WHERE e.namespace IN (?, ?) AND e.is_active = 1
+            WHERE e.model = ? AND e.model_revision = ? AND e.dimensions = ?
+              AND e.is_active = 1
+              AND ((e.namespace = ? AND e.prompt_version = ?)
+                OR (e.namespace = ? AND e.prompt_version = ?))
               AND e.input_sha256 = a.sha256 AND a.is_available = 1
-            """, arguments: [embeddingNamespace, videoEmbeddingNamespace])
-        return try rows.enumerated().compactMap { index, row in
-            if index.isMultiple(of: 64) { try Task.checkCancellation() }
-            let model: String = row["model"]
-            let revision: String = row["model_revision"]
-            let prompt: String = row["prompt_version"]
-            let dimensions: Int = row["dimensions"]
-            let namespace: String = row["namespace"]
-            let blob: Data = row["vector"]
-            guard model == embeddingModel, revision == embeddingRevision,
-                  ((namespace == embeddingNamespace && prompt == embeddingPrompt)
-                    || (namespace == videoEmbeddingNamespace && prompt == videoEmbeddingPrompt)),
-                  dimensions == embeddingDimensions, let vector = decodeVector(blob) else { return nil }
-            let length = vector.reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot()
-            guard length > 0, length.isFinite else { return nil }
-            return Embedding(assetID: row["asset_id"], vector: vector, length: length,
-                             minimumSimilarity: namespace == videoEmbeddingNamespace
-                                ? minVideoSimilarity : minVisualSimilarity)
+            """, arguments: [
+                embeddingModel,
+                embeddingRevision,
+                embeddingDimensions,
+                embeddingNamespace,
+                embeddingPrompt,
+                videoEmbeddingNamespace,
+                videoEmbeddingPrompt,
+            ])
+
+        let expectedByteCount = embeddingDimensions * MemoryLayout<Float>.size
+        let reserveCount = max(expectedCount, 0)
+        var assetIDs: [String] = []
+        var minimumSimilarities: [Float] = []
+        var normalizedVectors: [Float] = []
+        if reserveCount > 0 {
+            assetIDs.reserveCapacity(reserveCount)
+            minimumSimilarities.reserveCapacity(reserveCount)
+            normalizedVectors.reserveCapacity(reserveCount * embeddingDimensions)
         }
+
+        let minImageF32 = Float(minVisualSimilarity)
+        let minVideoF32 = Float(minVideoSimilarity)
+        var scratch = [Float](repeating: 0, count: embeddingDimensions)
+        var rowIndex = 0
+
+        while let row = try cursor.next() {
+            if rowIndex.isMultiple(of: 64) { try Task.checkCancellation() }
+            rowIndex += 1
+
+            let valid: Bool = try row.withUnsafeData(atIndex: 1) { data in
+                guard let data, data.count == expectedByteCount else { return false }
+                return data.withUnsafeBytes { raw in
+                    guard let src = raw.baseAddress else { return false }
+                    return scratch.withUnsafeMutableBufferPointer { dst in
+                        let ptr = dst.baseAddress!
+                        memcpy(ptr, src, expectedByteCount)
+                        var normSq: Float = 0
+                        vDSP_svesq(ptr, 1, &normSq, vDSP_Length(embeddingDimensions))
+                        guard normSq > 0, normSq.isFinite else { return false }
+                        var norm = normSq.squareRoot()
+                        guard norm > 0, norm.isFinite else { return false }
+                        if norm != 1.0 {
+                            vDSP_vsdiv(ptr, 1, &norm, ptr, 1, vDSP_Length(embeddingDimensions))
+                        }
+                        return true
+                    }
+                }
+            }
+            guard valid else { continue }
+
+            let assetID: String = row[0]
+            let namespace: String = row[2]
+            assetIDs.append(assetID)
+            minimumSimilarities.append(namespace == videoEmbeddingNamespace ? minVideoF32 : minImageF32)
+            normalizedVectors.append(contentsOf: scratch)
+        }
+
+        if assetIDs.isEmpty {
+            return EmbeddingMatrix(assetIDs: [], minimumSimilarities: [], normalizedVectors: [], count: 0)
+        }
+        return EmbeddingMatrix(
+            assetIDs: assetIDs,
+            minimumSimilarities: minimumSimilarities,
+            normalizedVectors: normalizedVectors,
+            count: assetIDs.count
+        )
     }
 
-    private static func decodeVector(_ data: Data) -> [Float]? {
-        guard data.count == embeddingDimensions * MemoryLayout<Float>.size else { return nil }
-        return data.withUnsafeBytes { raw in
-            (0..<embeddingDimensions).map { raw.loadUnaligned(fromByteOffset: $0 * 4, as: Float.self) }
+    private static func rankVisualMatches(
+        queryVector: [Float],
+        matrix: EmbeddingMatrix,
+        snapshot: Snapshot,
+        needsFilter: Bool,
+        section: PhotoSection,
+        interval: DateInterval?,
+        identifiers: [String],
+        supportedTextIDs: Set<String>
+    ) throws -> (ranked: [VisualMatch], visualSearchRan: Bool) {
+        guard matrix.count > 0 else { return ([], false) }
+        let unfiltered = !needsFilter && identifiers.isEmpty
+        var matchingIndices: [Int] = []
+        if !unfiltered {
+            let identifierBytes = identifiers.map { Array($0.utf8) }
+            matchingIndices.reserveCapacity(min(matrix.count, 512))
+            snapshot.textArena.withUnsafeBufferPointer { arenaBuf in
+                let arenaBase = arenaBuf.baseAddress
+                for i in 0..<matrix.count {
+                    let assetID = matrix.assetIDs[i]
+                    guard let doc = snapshot.documentsByID[assetID] else { continue }
+                    if needsFilter, !matchesFilter(doc, section: section, interval: interval) {
+                        continue
+                    }
+                    if !identifierBytes.isEmpty {
+                        let docBase = arenaBase.map { $0 + doc.textOffset }
+                        let allMatch = identifierBytes.allSatisfy { needle in
+                            needle.isEmpty || containsBytes(haystack: docBase, haystackLen: doc.textLength, needle: needle)
+                        }
+                        guard allMatch else { continue }
+                    }
+                    matchingIndices.append(i)
+                }
+            }
+            guard !matchingIndices.isEmpty else { return ([], false) }
         }
+
+        guard queryVector.count == embeddingDimensions else {
+            return ([], true)
+        }
+
+        let queryDouble = normalizedVector(queryVector.map(Double.init))
+        let queryFloat = queryDouble.map(Float.init)
+        let minUncorroboratedF32 = Float(minUncorroboratedVisualSimilarity)
+        let minVideoF32 = Float(minVideoSimilarity)
+
+        var workspace = [Double](repeating: 0, count: embeddingDimensions)
+        var ranked: [VisualMatch] = []
+
+        try matrix.normalizedVectors.withUnsafeBufferPointer { matrixBuf in
+            let matrixBase = matrixBuf.baseAddress!
+            try queryFloat.withUnsafeBufferPointer { queryFloatBuf in
+                let queryFloatBase = queryFloatBuf.baseAddress!
+                try queryDouble.withUnsafeBufferPointer { queryDoubleBuf in
+                    let queryDoubleBase = queryDoubleBuf.baseAddress!
+                    try workspace.withUnsafeMutableBufferPointer { workspaceBuf in
+                        let workspaceBase = workspaceBuf.baseAddress!
+
+                        @inline(__always)
+                        func refineAndAppend(index i: Int, simF32: Float) {
+                            let assetID = matrix.assetIDs[i]
+                            let baseMinF32 = matrix.minimumSimilarities[i]
+                            // Partial text evidence can support an image synonym match.
+                            // Without it, require a stronger signal than the base gate.
+                            let corroborated = supportedTextIDs.contains(assetID)
+                            let minSimF32 = corroborated ? baseMinF32 : max(baseMinF32, minUncorroboratedF32)
+                            guard simF32.isFinite, simF32 >= minSimF32 - visualRefinementMargin else { return }
+
+                            let baseMinDouble = baseMinF32 == minVideoF32 ? minVideoSimilarity : minVisualSimilarity
+                            let minSimDouble = corroborated
+                                ? baseMinDouble
+                                : max(baseMinDouble, minUncorroboratedVisualSimilarity)
+                            var dot = 0.0
+                            let vecPtr = matrixBase + (i * embeddingDimensions)
+                            vDSP_vspdp(vecPtr, 1, workspaceBase, 1, vDSP_Length(embeddingDimensions))
+                            vDSP_dotprD(queryDoubleBase, 1, workspaceBase, 1, &dot, vDSP_Length(embeddingDimensions))
+                            guard dot.isFinite, dot >= minSimDouble else { return }
+                            ranked.append(VisualMatch(assetID: assetID, similarity: dot))
+                        }
+
+                        if unfiltered {
+                            try Task.checkCancellation()
+                            var scores = [Float](repeating: 0, count: matrix.count)
+                            scores.withUnsafeMutableBufferPointer { scoresBuf in
+                                // vDSP_mmul computes the single-call matrix-vector product on AMX
+                                // without macOS 13.3+ CLAPACK deprecation warnings on cblas_sgemv.
+                                vDSP_mmul(
+                                    matrixBase, 1,
+                                    queryFloatBase, 1,
+                                    scoresBuf.baseAddress!, 1,
+                                    vDSP_Length(matrix.count),
+                                    1,
+                                    vDSP_Length(embeddingDimensions)
+                                )
+                            }
+                            for i in 0..<matrix.count {
+                                if i.isMultiple(of: 256) { try Task.checkCancellation() }
+                                refineAndAppend(index: i, simF32: scores[i])
+                            }
+                        } else {
+                            for (step, i) in matchingIndices.enumerated() {
+                                if step.isMultiple(of: 64) { try Task.checkCancellation() }
+                                var simF32: Float = 0
+                                vDSP_dotpr(
+                                    matrixBase + (i * embeddingDimensions), 1,
+                                    queryFloatBase, 1,
+                                    &simF32,
+                                    vDSP_Length(embeddingDimensions)
+                                )
+                                refineAndAppend(index: i, simF32: simF32)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ranked.sort { lhs, rhs in
+            lhs.similarity == rhs.similarity
+                ? lhs.assetID < rhs.assetID
+                : lhs.similarity > rhs.similarity
+        }
+        return (ranked, true)
     }
 
     private static func normalizedVector(_ vector: [Double]) -> [Double] {
         let norm = vector.reduce(0) { $0 + $1 * $1 }.squareRoot()
         guard norm > 0, norm.isFinite else { return vector }
         return vector.map { $0 / norm }
-    }
-
-    /// Cosine similarity against an already-normalized query vector.
-    private static func cosine(_ query: [Double], _ candidate: Embedding, workspace: inout [Double]) -> Double? {
-        guard query.count == candidate.vector.count, !query.isEmpty else { return nil }
-        var dot = 0.0
-        // Keep cached vectors compact, but score in double precision using a
-        // reusable workspace and the system's vector operations.
-        query.withUnsafeBufferPointer { queryBuffer in
-            candidate.vector.withUnsafeBufferPointer { candidateBuffer in
-                workspace.withUnsafeMutableBufferPointer { converted in
-                    vDSP_vspdp(candidateBuffer.baseAddress!, 1, converted.baseAddress!, 1, vDSP_Length(query.count))
-                    vDSP_dotprD(queryBuffer.baseAddress!, 1, converted.baseAddress!, 1, &dot, vDSP_Length(query.count))
-                }
-            }
-        }
-        let similarity = dot / candidate.length
-        return similarity.isFinite ? similarity : nil
     }
 
     /// Fuses ranks rather than adding incompatible lexical and cosine scores.
@@ -792,19 +1186,34 @@ enum PhotoSearchEngine {
         Coverage(query: query).value(in: text)
     }
 
+    @inline(__always)
+    private static func containsBytes(
+        haystack: UnsafePointer<UInt8>?,
+        haystackLen: Int,
+        needle: [UInt8]
+    ) -> Bool {
+        let needleLen = needle.count
+        guard needleLen > 0 else { return true }
+        guard let haystack, haystackLen >= needleLen else { return false }
+        return needle.withUnsafeBufferPointer { needleBuf in
+            guard let needleBase = needleBuf.baseAddress else { return false }
+            return memmem(haystack, haystackLen, needleBase, needleLen) != nil
+        }
+    }
+
     /// Prepare query terms and covered-position bitmasks once, then reuse across the library.
-    private struct Coverage {
+    private struct Coverage: Sendable {
         let query: String
-        let queryBytes: Data
+        let queryBytes: [UInt8]
         let posCount: Int
         let posMask: UInt64
-        let smallTerms: [(String, Data, UInt64)]
-        let largeTerms: [(String, Data, [Int])]
+        let smallTerms: [(String, [UInt8], UInt64)]
+        let largeTerms: [(String, [UInt8], [Int])]
 
         init(query: String) {
             let lowered = query.lowercased()
             self.query = lowered
-            queryBytes = Data(lowered.utf8)
+            queryBytes = Array(lowered.utf8)
             let significant = strippedFillers(lowered)
             let values = Array(significant.unicodeScalars)
             let positionIndices = values.indices.filter { isAlphanumeric(values[$0]) }
@@ -817,7 +1226,7 @@ enum PhotoSearchEngine {
                     mask |= (UInt64(1) << pos)
                 }
                 posMask = mask
-                var compiled: [(String, Data, UInt64)] = []
+                var compiled: [(String, [UInt8], UInt64)] = []
                 compiled.reserveCapacity(fallback.count)
                 for term in fallback {
                     let termValues = Array(term.unicodeScalars)
@@ -836,7 +1245,7 @@ enum PhotoSearchEngine {
                     }
                     spanMask &= mask
                     if spanMask != 0 {
-                        compiled.append((term, Data(term.utf8), spanMask))
+                        compiled.append((term, Array(term.utf8), spanMask))
                     }
                 }
                 smallTerms = compiled
@@ -845,7 +1254,7 @@ enum PhotoSearchEngine {
                 posMask = 0
                 smallTerms = []
                 let positionSet = Set(positionIndices)
-                var compiled: [(String, Data, [Int])] = []
+                var compiled: [(String, [UInt8], [Int])] = []
                 compiled.reserveCapacity(fallback.count)
                 for term in fallback {
                     let termValues = Array(term.unicodeScalars)
@@ -863,21 +1272,21 @@ enum PhotoSearchEngine {
                         }
                     }
                     if !coveredPositions.isEmpty {
-                        compiled.append((term, Data(term.utf8), Array(coveredPositions)))
+                        compiled.append((term, Array(term.utf8), Array(coveredPositions)))
                     }
                 }
                 largeTerms = compiled
             }
         }
 
-        func value(in text: String, bytes: Data? = nil) -> Double {
+        func value(in text: String) -> Double {
             guard posCount > 0 else {
-                return (bytes.map { $0.range(of: queryBytes) != nil } ?? text.contains(query)) ? 1 : 0
+                return text.contains(query) ? 1 : 0
             }
             if !smallTerms.isEmpty || posMask != 0 {
                 var hitMask: UInt64 = 0
-                for (term, needle, spanMask) in smallTerms {
-                    guard bytes.map({ $0.range(of: needle) != nil }) ?? text.contains(term) else { continue }
+                for (term, _, spanMask) in smallTerms {
+                    guard text.contains(term) else { continue }
                     hitMask |= spanMask
                     if hitMask == posMask {
                         return 1.0
@@ -886,8 +1295,35 @@ enum PhotoSearchEngine {
                 return Double(hitMask.nonzeroBitCount) / Double(posCount)
             }
             var covered: Set<Int> = []
-            for (term, needle, positions) in largeTerms {
-                guard bytes.map({ $0.range(of: needle) != nil }) ?? text.contains(term) else { continue }
+            for (term, _, positions) in largeTerms {
+                guard text.contains(term) else { continue }
+                covered.formUnion(positions)
+                if covered.count == posCount {
+                    return 1.0
+                }
+            }
+            return Double(covered.count) / Double(posCount)
+        }
+
+        func value(inSlice base: UnsafePointer<UInt8>?, count: Int) -> Double {
+            guard posCount > 0 else {
+                guard !queryBytes.isEmpty else { return 0 }
+                return containsBytes(haystack: base, haystackLen: count, needle: queryBytes) ? 1 : 0
+            }
+            if !smallTerms.isEmpty || posMask != 0 {
+                var hitMask: UInt64 = 0
+                for (_, needle, spanMask) in smallTerms {
+                    guard containsBytes(haystack: base, haystackLen: count, needle: needle) else { continue }
+                    hitMask |= spanMask
+                    if hitMask == posMask {
+                        return 1.0
+                    }
+                }
+                return Double(hitMask.nonzeroBitCount) / Double(posCount)
+            }
+            var covered: Set<Int> = []
+            for (_, needle, positions) in largeTerms {
+                guard containsBytes(haystack: base, haystackLen: count, needle: needle) else { continue }
                 covered.formUnion(positions)
                 if covered.count == posCount {
                     return 1.0
@@ -959,47 +1395,199 @@ enum PhotoSearchEngine {
 
     // MARK: - Database
 
-    /// Returns true if `text` might change under `.lowercased()` (skips lowercase ASCII and U+3000...U+9FFF).
-    private static func needsLowercasing(_ text: String) -> Bool {
-        var raw = text
-        return raw.withUTF8 { buffer in
-            var index = 0
-            let count = buffer.count
-            while index < count {
-                let byte = buffer[index]
-                if byte < 0x80 {
-                    if byte >= 0x41 && byte <= 0x5A { return true }
-                    index += 1
-                } else if byte >= 0xE3 && byte <= 0xE9 {
-                    index += 3
+    /// Appends lowercased UTF-8 bytes from a SQLite TEXT column directly into `arena`,
+    /// avoiding Swift String allocation for ASCII and UTF-8 scalar ranges that are
+    /// provably invariant under Unicode `.lowercased()`.
+    private static func appendLowercasedUTF8(
+        from row: Row,
+        atIndex columnIndex: Int,
+        into arena: inout [UInt8]
+    ) throws -> (offset: Int, length: Int) {
+        let start = arena.count
+        try row.withUnsafeData(atIndex: columnIndex) { data in
+            guard let data, !data.isEmpty else { return }
+            data.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                let count = raw.count
+                var hasASCIIUpper = false
+                var needsUnicode = false
+                var index = 0
+                while index < count {
+                    let b = base[index]
+                    if b < 0x80 {
+                        if b >= 0x41 && b <= 0x5A { hasASCIIUpper = true }
+                        index += 1
+                    } else if b == 0xC2, index + 1 < count, (base[index + 1] & 0xC0) == 0x80 {
+                        index += 2
+                    } else if b == 0xC3,
+                              index + 1 < count,
+                              (base[index + 1] == 0x97 || (base[index + 1] >= 0xA0 && base[index + 1] <= 0xBF)) {
+                        index += 2
+                    } else if b == 0xE2,
+                              index + 2 < count,
+                              (base[index + 1] & 0xC0) == 0x80,
+                              (base[index + 2] & 0xC0) == 0x80 {
+                        let b1 = base[index + 1]
+                        let b2 = base[index + 2]
+                        if b1 <= 0x83
+                            || (b1 == 0x86 && b2 >= 0x90)
+                            || (b1 >= 0x87 && b1 <= 0x91)
+                            || (b1 >= 0x94 && b1 <= 0xAF) {
+                            index += 3
+                        } else {
+                            needsUnicode = true
+                            break
+                        }
+                    } else if b >= 0xE3 && b <= 0xE9,
+                              index + 2 < count,
+                              (base[index + 1] & 0xC0) == 0x80,
+                              (base[index + 2] & 0xC0) == 0x80 {
+                        index += 3
+                    } else if b == 0xEF,
+                              index + 2 < count,
+                              (base[index + 2] & 0xC0) == 0x80 {
+                        let b1 = base[index + 1]
+                        let b2 = base[index + 2]
+                        if (b1 == 0xBC && (b2 <= 0xA0 || b2 >= 0xBB))
+                            || (b1 == 0xBD && b2 <= 0xAF) {
+                            index += 3
+                        } else {
+                            needsUnicode = true
+                            break
+                        }
+                    } else if b == 0xF0,
+                              index + 3 < count,
+                              base[index + 1] == 0x9F,
+                              (base[index + 2] & 0xC0) == 0x80,
+                              (base[index + 3] & 0xC0) == 0x80 {
+                        index += 4
+                    } else {
+                        needsUnicode = true
+                        break
+                    }
+                }
+                if !needsUnicode {
+                    if !hasASCIIUpper {
+                        arena.append(contentsOf: UnsafeBufferPointer(start: base, count: count))
+                    } else {
+                        arena.reserveCapacity(arena.count + count)
+                        for i in 0..<count {
+                            let b = base[i]
+                            arena.append((b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b)
+                        }
+                    }
                 } else {
-                    return true
+                    let lower = String(decoding: UnsafeBufferPointer(start: base, count: count), as: UTF8.self).lowercased()
+                    arena.append(contentsOf: lower.utf8)
                 }
             }
-            return false
         }
+        return (start, arena.count - start)
     }
 
-    private static func makeDocument(from row: Row) -> Document {
-        let rawSearchText: String = row["search_text"]
-        let lower = needsLowercasing(rawSearchText) ? rawSearchText.lowercased() : rawSearchText
-        return Document(
-            assetID: row["asset_id"],
-            assetType: row["asset_type"],
-            shortCaption: row["short_caption"],
-            searchText: rawSearchText,
-            thumbnailPath: row["thumbnail_path"],
-            filePath: row["file_path"],
-            filename: row["filename"],
-            capturedAt: row["captured_at"],
-            width: row["width"],
-            height: row["height"],
-            annotationModel: row["annotation_model"],
-            annotationJSON: row["annotation_json"],
-            durationSeconds: IndexedPhoto.videoDuration(from: row["metadata_json"]),
-            searchTextLower: lower,
-            searchBytes: Data(lower.utf8)
-        )
+    private static func streamDocuments(
+        from cursor: RowCursor,
+        expectedCount: Int,
+        interval: DateInterval? = nil
+    ) throws -> (documents: [Document], textArena: [UInt8]) {
+        var documents: [Document] = []
+        var textArena: [UInt8] = []
+        if expectedCount > 0 {
+            documents.reserveCapacity(expectedCount)
+            textArena.reserveCapacity(min(expectedCount * 2600, 32 * 1024 * 1024))
+        }
+
+        var rowIndex = 0
+        while let row = try cursor.next() {
+            if rowIndex.isMultiple(of: 64) { try Task.checkCancellation() }
+            rowIndex += 1
+
+            let capturedAt: String? = row[2]
+            if let interval {
+                guard let capturedAt,
+                      let date = PhotoWorkerStatus.parseTimestamp(capturedAt),
+                      date >= interval.start && date < interval.end else { continue }
+            }
+
+            let (offset, length) = try appendLowercasedUTF8(from: row, atIndex: 3, into: &textArena)
+            documents.append(
+                Document(
+                    assetID: row[0],
+                    assetType: row[1],
+                    capturedAt: capturedAt,
+                    textOffset: offset,
+                    textLength: length
+                )
+            )
+        }
+        return (documents, textArena)
+    }
+
+    private static func loadHydratedPhotos(
+        _ db: Database,
+        for assetIDs: [String]
+    ) throws -> [String: IndexedPhoto] {
+        guard !assetIDs.isEmpty else { return [:] }
+        let uniqueIDs = deduped(assetIDs)
+        var result: [String: IndexedPhoto] = [:]
+        result.reserveCapacity(uniqueIDs.count)
+
+        let batchSize = 500
+        var start = 0
+        while start < uniqueIDs.count {
+            let end = min(start + batchSize, uniqueIDs.count)
+            let batch = Array(uniqueIDs[start..<end])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ", ")
+            let sql = """
+                SELECT
+                    a.id,
+                    COALESCE(d.asset_type, CASE WHEN json_extract(a.metadata_json, '$.media_type')='video' THEN 'video' ELSE 'other' END) AS asset_type,
+                    COALESCE(d.short_caption, '') AS short_caption,
+                    a.thumbnail_path,
+                    a.file_path,
+                    a.filename,
+                    a.captured_at,
+                    a.width,
+                    a.height,
+                    a.metadata_json,
+                    j.model,
+                    j.data_json
+                FROM assets AS a
+                LEFT JOIN search_docs AS d ON d.asset_id = a.id
+                LEFT JOIN artifacts AS j
+                    ON j.asset_id = a.id
+                    AND j.kind = 'annotation'
+                    AND j.is_active = 1
+                    AND j.input_sha256 = a.sha256
+                WHERE a.id IN (\(placeholders))
+                """
+            let cursor = try Row.fetchCursor(db, sql: sql, arguments: StatementArguments(batch))
+            while let row = try cursor.next() {
+                let assetID: String = row[0]
+                guard result[assetID] == nil else { continue }
+                let assetType: String = row[1]
+                let durationSeconds: Double? = assetType == "video"
+                    ? IndexedPhoto.videoDuration(from: row[9])
+                    : nil
+                let annotationJSON: String? = row[11]
+                result[assetID] = IndexedPhoto(
+                    id: assetID,
+                    thumbnailPath: row[3],
+                    filePath: row[4],
+                    filename: row[5],
+                    capturedAt: row[6],
+                    width: row[7],
+                    height: row[8],
+                    assetType: assetType,
+                    shortCaption: row[2],
+                    model: row[10],
+                    annotation: PhotoAnnotation.decode(annotationJSON),
+                    durationSeconds: durationSeconds
+                )
+            }
+            start = end
+        }
+        return result
     }
 
     private static func databaseHasFTS(_ db: Database) throws -> Bool {
@@ -1017,30 +1605,16 @@ enum PhotoSearchEngine {
         ftsQuery: String,
         section: PhotoSection,
         interval: DateInterval?
-    ) throws -> [Document] {
+    ) throws -> (documents: [Document], textArena: [UInt8]) {
         var sql = """
             SELECT
                 a.id AS asset_id,
                 d.asset_type AS asset_type,
-                d.short_caption AS short_caption,
-                d.search_text AS search_text,
-                a.thumbnail_path,
-                a.file_path,
-                a.filename,
                 a.captured_at,
-                a.width,
-                a.height,
-                a.metadata_json,
-                j.model AS annotation_model,
-                j.data_json AS annotation_json
+                d.search_text AS search_text
             FROM (SELECT DISTINCT asset_id FROM search_fts WHERE search_fts MATCH ?) AS f
             JOIN assets AS a ON a.id = f.asset_id
             JOIN search_docs AS d ON d.asset_id = f.asset_id
-            LEFT JOIN artifacts AS j
-                ON j.asset_id = a.id
-                AND j.kind = 'annotation'
-                AND j.is_active = 1
-                AND j.input_sha256 = a.sha256
             WHERE a.is_available = 1
             """
         var arguments: [DatabaseValueConvertible?] = [ftsQuery]
@@ -1048,42 +1622,23 @@ enum PhotoSearchEngine {
             sql += " AND d.asset_type = ?"
             arguments.append(assetType)
         }
-        let docs = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(arguments)).map(makeDocument(from:))
-        guard interval != nil else { return docs }
-        return docs.filter { matchesFilter($0, section: section, interval: interval) }
+        let cursor = try Row.fetchCursor(db, sql: sql, arguments: StatementArguments(arguments))
+        return try streamDocuments(from: cursor, expectedCount: 0, interval: interval)
     }
 
-    private static func loadDocuments(_ db: Database, section: PhotoSection) throws -> [Document] {
-        var sql = """
+    private static func loadDocuments(_ db: Database, expectedCount: Int) throws -> (documents: [Document], textArena: [UInt8]) {
+        let sql = """
             SELECT
                 a.id AS asset_id,
                 COALESCE(d.asset_type, CASE WHEN json_extract(a.metadata_json, '$.media_type')='video' THEN 'video' ELSE 'other' END) AS asset_type,
-                COALESCE(d.short_caption, '') AS short_caption,
-                COALESCE(d.search_text, '') AS search_text,
-                a.thumbnail_path,
-                a.file_path,
-                a.filename,
                 a.captured_at,
-                a.width,
-                a.height,
-                a.metadata_json,
-                j.model AS annotation_model,
-                j.data_json AS annotation_json
+                COALESCE(d.search_text, '') AS search_text
             FROM assets AS a
             LEFT JOIN search_docs AS d ON d.asset_id = a.id
-            LEFT JOIN artifacts AS j
-                ON j.asset_id = a.id
-                AND j.kind = 'annotation'
-                AND j.is_active = 1
-                AND j.input_sha256 = a.sha256
             WHERE a.is_available = 1
             """
-        var arguments: [DatabaseValueConvertible?] = []
-        if let assetType = section.assetType {
-            sql += " AND COALESCE(d.asset_type, CASE WHEN json_extract(a.metadata_json, '$.media_type')='video' THEN 'video' ELSE 'other' END) = ?"
-            arguments.append(assetType)
-        }
-        return try Row.fetchAll(db, sql: sql, arguments: StatementArguments(arguments)).map(makeDocument(from:))
+        let cursor = try Row.fetchCursor(db, sql: sql)
+        return try streamDocuments(from: cursor, expectedCount: expectedCount)
     }
 
     static func loadStats(_ db: Database) throws -> PhotoLibraryStats {

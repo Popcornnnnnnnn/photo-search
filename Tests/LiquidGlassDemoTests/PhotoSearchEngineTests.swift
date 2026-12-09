@@ -718,4 +718,156 @@ import Testing
         )
         #expect(out.photos.map(\.id) == ["legacy-1"])
     }
+
+    @Test func multicoreLexicalScanPreservesOrderCoverageAndAnnotations() throws {
+        let fixture = try makeFixture()
+        defer { cleanUp(fixture) }
+
+        // Insert > 512 documents in one transaction to exercise the concurrent chunked scan.
+        let queue = try DatabaseQueue(path: fixture.path)
+        try queue.write { db in
+            for i in 0..<540 {
+                let id = String(format: "bulk-%04d", i)
+                let caption = "Unrelated studio archive entry \(i)"
+                try db.execute(
+                    sql: """
+                        INSERT INTO assets(
+                            id, source_kind, source_identifier, file_path, thumbnail_path, sha256,
+                            filename, captured_at, width, height, metadata_json, imported_at, is_available
+                        ) VALUES (?, 'file', ?, ?, ?, ?, ?, ?, 100, 100, '{}', ?, 1)
+                        """,
+                    arguments: [id, id, "/unused-\(id).jpg", "/unused-\(id).jpg", id,
+                                "\(id).jpg", "2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z"]
+                )
+                try db.execute(
+                    sql: "INSERT INTO search_docs(asset_id, asset_type, short_caption, search_text, updated_at) VALUES (?, 'photo', ?, ?, ?)",
+                    arguments: [id, caption, caption.lowercased(), "2026-01-01T00:00:00Z"]
+                )
+            }
+        }
+        try queue.close()
+
+        try addPhoto(fixture.path, id: "hit-old", caption: "密码输入框", capturedAt: "2024-01-01T00:00:00Z")
+        try addPhoto(fixture.path, id: "hit-new", caption: "密码输入框", capturedAt: "2026-02-01T00:00:00Z")
+        try addPhoto(fixture.path, id: "hit-cjk-full", caption: "高架水泥柱，夜间骑行！", capturedAt: "2026-03-01T00:00:00Z")
+        try addPhoto(fixture.path, id: "hit-cjk-part", caption: "水泥柱旁的灯光", capturedAt: "2026-04-01T00:00:00Z")
+        try addPhoto(fixture.path, id: "hit-ident", caption: "OpenCode err503_retry panel", capturedAt: "2026-05-01T00:00:00Z")
+        let longQuery = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november"
+        try addPhoto(fixture.path, id: "hit-long", caption: longQuery, capturedAt: "2026-06-01T00:00:00Z")
+
+        PhotoSearchEngine.clearCache()
+        // 1-pattern memmem path over >= 512 docs
+        let shortCJK = try PhotoSearchEngine.search(query: "密码", section: .all, databasePath: fixture.path)
+        #expect(shortCJK.photos.map(\.id) == ["hit-new", "hit-old"])
+        #expect(shortCJK.photos.first?.annotation?.shortCaption == "密码输入框")
+        #expect(shortCJK.photos.first?.model == "test-model")
+
+        // > 4 pattern Aho-Corasick + zero-rescan filler coverage over >= 512 docs
+        let fillerCJK = try PhotoSearchEngine.search(query: "帮我找那张高架水泥柱的照片", section: .all, databasePath: fixture.path)
+        #expect(fillerCJK.photos.map(\.id) == ["hit-cjk-full", "hit-cjk-part"])
+
+        // <= 4 pattern memmem + identifier gate over >= 512 docs
+        let ident = try PhotoSearchEngine.search(query: "err503_retry opencode", section: .all, databasePath: fixture.path)
+        #expect(ident.photos.map(\.id) == ["hit-ident"])
+
+        // > 64 scalar query exercising largeTerms coverage fallback
+        let longOut = try PhotoSearchEngine.search(query: longQuery, section: .all, databasePath: fixture.path)
+        #expect(longOut.photos.map(\.id) == ["hit-long"])
+    }
+
+    @Test func visualRefinementHonorsDoubleThresholdBoundariesAndEdgeVectors() throws {
+        let fixture = try makeFixture()
+        defer { cleanUp(fixture) }
+
+        func unitVector(similarity: Double) -> [Float] {
+            var v = [Float](repeating: 0, count: 2048)
+            v[0] = Float(similarity)
+            v[1] = Float((1.0 - similarity * similarity).squareRoot())
+            return v
+        }
+
+        // Just below and just above 0.45 within the 1e-4 Float32 refinement margin
+        try addPhoto(fixture.path, id: "just-below", caption: "unrelated desk")
+        try addEmbedding(fixture.path, id: "just-below", vector: unitVector(similarity: 0.44995))
+        try addPhoto(fixture.path, id: "just-above", caption: "unrelated chair")
+        try addEmbedding(fixture.path, id: "just-above", vector: unitVector(similarity: 0.45005))
+
+        // Unnormalized vector scaled by 5.0 (should normalize to similarity 1.0)
+        try addPhoto(fixture.path, id: "unnormalized", caption: "unrelated lamp")
+        var scaled = [Float](repeating: 0, count: 2048)
+        scaled[0] = 5.0
+        try addEmbedding(fixture.path, id: "unnormalized", vector: scaled)
+
+        // Partial-NaN vector (only 1 NaN out of 2048 floats) and zero vector must be skipped
+        try addPhoto(fixture.path, id: "one-nan", caption: "unrelated mug")
+        var oneNaN = axisVector(0)
+        oneNaN[1024] = .nan
+        try addEmbedding(fixture.path, id: "one-nan", vector: oneNaN)
+        try addPhoto(fixture.path, id: "zero-vec", caption: "unrelated pen")
+        try addEmbedding(fixture.path, id: "zero-vec", vector: [Float](repeating: 0, count: 2048))
+
+        // Video boundary around 0.55
+        try addPhoto(fixture.path, id: "vid-below", caption: "unrelated clip", assetType: "video")
+        try addEmbedding(fixture.path, id: "vid-below", vector: unitVector(similarity: 0.54995), video: true)
+        try addPhoto(fixture.path, id: "vid-above", caption: "unrelated clip 2", assetType: "video")
+        try addEmbedding(fixture.path, id: "vid-above", vector: unitVector(similarity: 0.55005), video: true)
+
+        PhotoSearchEngine.clearCache()
+        let out = try PhotoSearchEngine.search(
+            query: "桥下休息", section: .all, databasePath: fixture.path, queryVector: axisVector(0)
+        )
+        #expect(out.visualSearchRan == true)
+        #expect(out.photos.map(\.id) == ["unnormalized", "vid-above", "just-above"])
+
+        // Filtered video search exercises vDSP_dotpr slice scoring + refinement
+        let vidOnly = try PhotoSearchEngine.search(
+            query: "桥下休息", section: .video, databasePath: fixture.path, queryVector: axisVector(0)
+        )
+        #expect(vidOnly.visualSearchRan == true)
+        #expect(vidOnly.photos.map(\.id) == ["vid-above"])
+
+        // Wrong-dimension query vector keeps visualSearchRan true and returns no visual matches
+        let wrongDim = try PhotoSearchEngine.search(
+            query: "桥下休息", section: .all, databasePath: fixture.path, queryVector: [1, 0, 0]
+        )
+        #expect(wrongDim.visualSearchRan == true)
+        #expect(wrongDim.photos.isEmpty)
+    }
+
+    @Test func arenaLowercasingMatchesMixedASCIIFullwidthAndAccentedUnicode() throws {
+        let fixture = try makeFixture()
+        defer { cleanUp(fixture) }
+
+        let queue = try DatabaseQueue(path: fixture.path)
+        try queue.write { db in
+            let rows: [(String, String)] = [
+                ("ascii-upper", "OpenCode ECONNREFUSED Panel"),
+                ("cjk-fullwidth-punct", "高架水泥柱，夜间骑行！"),
+                ("fullwidth-latin", "ＡＢＣＤ 测试"),
+                ("accented", "CAFÉ NAÏVE Menu"),
+            ]
+            for (id, rawText) in rows {
+                try db.execute(
+                    sql: """
+                        INSERT INTO assets(
+                            id, source_kind, source_identifier, file_path, thumbnail_path, sha256,
+                            filename, captured_at, width, height, metadata_json, imported_at, is_available
+                        ) VALUES (?, 'file', ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z', 100, 100, '{}', '2026-01-01T00:00:00Z', 1)
+                        """,
+                    arguments: [id, id, "/unused-\(id).jpg", "/unused-\(id).jpg", id, "\(id).jpg"]
+                )
+                try db.execute(
+                    sql: "INSERT INTO search_docs(asset_id, asset_type, short_caption, search_text, updated_at) VALUES (?, 'photo', ?, ?, '2026-01-01T00:00:00Z')",
+                    arguments: [id, rawText, rawText]
+                )
+            }
+        }
+        try queue.close()
+
+        PhotoSearchEngine.clearCache()
+        #expect(try PhotoSearchEngine.search(query: "econnrefused", section: .all, databasePath: fixture.path).photos.map(\.id) == ["ascii-upper"])
+        #expect(try PhotoSearchEngine.search(query: "高架水泥柱", section: .all, databasePath: fixture.path).photos.map(\.id) == ["cjk-fullwidth-punct"])
+        #expect(try PhotoSearchEngine.search(query: "ａｂｃｄ", section: .all, databasePath: fixture.path).photos.map(\.id) == ["fullwidth-latin"])
+        #expect(try PhotoSearchEngine.search(query: "café", section: .all, databasePath: fixture.path).photos.map(\.id) == ["accented"])
+    }
 }
