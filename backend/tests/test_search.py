@@ -409,3 +409,160 @@ class SearchTests(unittest.TestCase):
             self.assertGreaterEqual(version, 2)
             hits = migrated.search_docs_fts('"espresso"')
             self.assertEqual([row["asset_id"] for row in hits], ["legacy-1"])
+
+    def test_warm_caches_invalidate_on_same_connection_writes(self):
+        self.add_photo("initial", "密码输入框", axis=0)
+        qvec = [1.0] + [0.0] * (DIMENSIONS - 1)
+        with patch("photo_search.search.embed_query", return_value=qvec):
+            first_lex = search(self.db, "密码", expand=False, hybrid=False)
+            first_hyb = search(self.db, "桥下休息", expand=False, hybrid=True)
+        self.assertEqual([r["asset_id"] for r in first_lex["results"]], ["initial"])
+        self.assertEqual([r["asset_id"] for r in first_hyb["results"]], ["initial"])
+
+        # Same-connection writes via Database.transaction() must invalidate both caches.
+        self.add_photo("added", "新的密码页面", axis=0)
+        self.db.upsert_embedding(
+            asset_id="initial", namespace=EMBEDDING_NAMESPACE, model=EMBEDDING_MODEL,
+            model_revision=EMBEDDING_REVISION, prompt_version=EMBEDDING_PROMPT,
+            vector=[0.0, 1.0] + [0.0] * (DIMENSIONS - 2),
+        )
+        with patch("photo_search.search.embed_query", return_value=qvec):
+            second_lex = search(self.db, "密码", expand=False, hybrid=False)
+            second_hyb = search(self.db, "桥下休息", expand=False, hybrid=True)
+        self.assertEqual({r["asset_id"] for r in second_lex["results"]}, {"initial", "added"})
+        self.assertEqual([r["asset_id"] for r in second_hyb["results"]], ["added"])
+
+        # Direct SQL on db.conn (bypassing Database.transaction) must also invalidate caches.
+        self.db.conn.execute("UPDATE assets SET is_available=0 WHERE id='added'")
+        self.db.conn.commit()
+        with patch("photo_search.search.embed_query", return_value=qvec):
+            third_lex = search(self.db, "密码", expand=False, hybrid=False)
+            third_hyb = search(self.db, "桥下休息", expand=False, hybrid=True)
+        self.assertEqual([r["asset_id"] for r in third_lex["results"]], ["initial"])
+        self.assertEqual(third_hyb["results"], [])
+
+    def test_warm_caches_invalidate_on_external_connection_writes(self):
+        self.add_photo("first", "密码备忘录", axis=1)
+        qvec = [1.0] + [0.0] * (DIMENSIONS - 1)
+        # Prime both non-FTS search_docs cache and hybrid embedding cache on self.db.
+        with patch("photo_search.search.embed_query", return_value=qvec):
+            before_lex = search(self.db, "密码", expand=False, hybrid=False)
+            before_hyb = search(self.db, "桥下休息", expand=False, hybrid=True)
+        self.assertEqual([r["asset_id"] for r in before_lex["results"]], ["first"])
+        self.assertEqual(before_hyb["results"], [])
+
+        # Mutate the SQLite database through a completely separate connection.
+        with Database(self.path) as external:
+            external.upsert_asset({
+                "id": "ext-photo", "source_kind": "file", "source_identifier": "ext-photo",
+                "file_path": "/ext.jpg", "thumbnail_path": "/ext.jpg",
+                "sha256": "ext-photo", "filename": "ext.jpg", "metadata": {},
+            })
+            external.add_artifact(
+                asset_id="ext-photo", kind="annotation", producer="test",
+                input_sha256="ext-photo",
+                data={"asset_type": "photo", "short_caption": "外部写入密码截图"},
+            )
+            external.rebuild_search_doc("ext-photo")
+            external.upsert_embedding(
+                asset_id="ext-photo", namespace=EMBEDDING_NAMESPACE, model=EMBEDDING_MODEL,
+                model_revision=EMBEDDING_REVISION, prompt_version=EMBEDDING_PROMPT,
+                vector=qvec,
+            )
+
+        with patch("photo_search.search.embed_query", return_value=qvec):
+            after_lex = search(self.db, "密码", expand=False, hybrid=False)
+            after_hyb = search(self.db, "桥下休息", expand=False, hybrid=True)
+        self.assertEqual({r["asset_id"] for r in after_lex["results"]}, {"first", "ext-photo"})
+        self.assertEqual([r["asset_id"] for r in after_hyb["results"]], ["ext-photo"])
+
+    def test_float64_boundary_verification_matches_exact_thresholds(self):
+        # Construct vectors with exact float64 cosine similarities tightly straddling
+        # MIN_UNCORROBORATED_VISUAL_SIMILARITY (0.45), MIN_VISUAL_SIMILARITY (0.40),
+        # and MIN_VIDEO_SIMILARITY (0.55) within float32 rounding noise (~1e-7).
+        import struct
+
+        def make_unit_pair(target: float, delta: float) -> tuple[list[float], float]:
+            # Compute float32-stored vector and its exact float64 cosine against [1, 0, ...].
+            raw_x = struct.unpack("<f", struct.pack("<f", target + delta))[0]
+            raw_y = struct.unpack("<f", struct.pack("<f", math.sqrt(max(0.0, 1.0 - raw_x * raw_x))))[0]
+            exact = raw_x / math.sqrt(raw_x * raw_x + raw_y * raw_y)
+            return [raw_x, raw_y] + [0.0] * (DIMENSIONS - 2), exact
+
+        qvec = [1.0] + [0.0] * (DIMENSIONS - 1)
+        below_uncorr, exact_below = make_unit_pair(0.45, -1e-6)
+        above_uncorr, exact_above = make_unit_pair(0.45, +1e-6)
+        below_corr, exact_below_corr = make_unit_pair(0.40, -1e-6)
+        above_corr, exact_above_corr = make_unit_pair(0.40, +1e-6)
+        below_video, _ = make_unit_pair(0.55, -1e-6)
+        above_video, exact_video = make_unit_pair(0.55, +1e-6)
+        self.assertLess(exact_below, 0.45)
+        self.assertGreaterEqual(exact_above, 0.45)
+        self.assertLess(exact_below_corr, 0.40)
+        self.assertGreaterEqual(exact_above_corr, 0.40)
+        self.assertGreaterEqual(exact_video, 0.55)
+
+        query = "mountain ocean river forest"
+        for aid, caption, vec, is_video in (
+            ("below-uncorr", "kitchen table lamp", below_uncorr, False),
+            ("above-uncorr", "kitchen table lamp", above_uncorr, False),
+            ("below-corr", "mountain cabin", below_corr, False),
+            ("above-corr", "mountain cabin", above_corr, False),
+            ("below-video", "kitchen table lamp", below_video, True),
+            ("above-video", "kitchen table lamp", above_video, True),
+        ):
+            self.add_photo(aid, caption, asset_type="video" if is_video else "photo")
+            self.db.upsert_embedding(
+                asset_id=aid,
+                namespace=VIDEO_EMBEDDING_NAMESPACE if is_video else EMBEDDING_NAMESPACE,
+                model=EMBEDDING_MODEL, model_revision=EMBEDDING_REVISION,
+                prompt_version=VIDEO_EMBEDDING_PROMPT if is_video else EMBEDDING_PROMPT,
+                vector=vec,
+            )
+
+        with patch("photo_search.search.embed_query", return_value=qvec):
+            res = search(self.db, query, limit=20)
+        by_id = {r["asset_id"]: r for r in res["results"]}
+        self.assertEqual(set(by_id.keys()), {"above-uncorr", "above-corr", "above-video"})
+        self.assertAlmostEqual(by_id["above-uncorr"]["visual_similarity"], exact_above, places=15)
+        self.assertAlmostEqual(by_id["above-corr"]["visual_similarity"], exact_above_corr, places=15)
+        self.assertAlmostEqual(by_id["above-video"]["visual_similarity"], exact_video, places=15)
+
+    def test_active_artifacts_batch_matches_single_lookup_contract(self):
+        self.assertEqual(self.db.active_artifacts_batch([], "annotation"), {})
+        self.add_photo("a1", "first caption", axis=0)
+        self.add_photo("a2", "second caption", axis=0)
+        # Add a second active artifact with higher id on a1 to confirm newest wins.
+        self.db.add_artifact(
+            asset_id="a1", kind="annotation", producer="test", model="v2-model",
+            input_sha256="a1", data={"asset_type": "photo", "short_caption": "newer caption"},
+        )
+        # Unannotated asset should be omitted from the batch result.
+        self.db.upsert_asset({
+            "id": "no-ann", "source_kind": "file", "source_identifier": "no-ann",
+            "file_path": "/unused.jpg", "thumbnail_path": "/unused.jpg",
+            "sha256": "no-ann", "filename": "no-ann.jpg", "metadata": {},
+        })
+        batch = self.db.active_artifacts_batch(["a1", "a2", "no-ann", "a1"], "annotation")
+        self.assertEqual(set(batch.keys()), {"a1", "a2"})
+        self.assertEqual(batch["a1"], self.db.active_artifact("a1", "annotation"))
+        self.assertEqual(batch["a2"], self.db.active_artifact("a2", "annotation"))
+        self.assertEqual(batch["a1"]["model"], "v2-model")
+
+    def test_corrupt_vector_filtered_out_by_asset_type_does_not_break_search(self):
+        self.add_photo("good-photo", "骑行头盔", asset_type="photo", axis=0)
+        self.add_photo("bad-chat", "聊天记录", asset_type="chat_screenshot")
+        self.db.upsert_embedding(
+            asset_id="bad-chat", namespace=EMBEDDING_NAMESPACE, model=EMBEDDING_MODEL,
+            model_revision=EMBEDDING_REVISION, prompt_version=EMBEDDING_PROMPT,
+            vector=[float("nan")] * DIMENSIONS,
+        )
+        qvec = [1.0] + [0.0] * (DIMENSIONS - 1)
+        with patch("photo_search.search.embed_query", return_value=qvec):
+            filtered = search(self.db, "桥下休息", asset_type="photo")
+            unfiltered = search(self.db, "骑行头盔")
+        self.assertEqual(filtered["plan"]["retrieval"], "hybrid")
+        self.assertNotIn("embedding_error", filtered["plan"])
+        self.assertEqual([r["asset_id"] for r in filtered["results"]], ["good-photo"])
+        self.assertEqual(unfiltered["plan"]["retrieval"], "lexical")
+        self.assertIn("embedding_error", unfiltered["plan"])

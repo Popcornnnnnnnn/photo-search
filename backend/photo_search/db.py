@@ -142,6 +142,10 @@ class Database:
         self.conn.executescript(SCHEMA)
         self.conn.commit()
         self._migrate()
+        self._local_write_version = 0
+        self._search_docs_cache: dict[bool, tuple[tuple[int, int, int], dict[str, sqlite3.Row], list[tuple[str, str, str]]]] = {}
+        self._searchable_count_cache: dict[tuple[bool, str | None], tuple[tuple[int, int, int], int]] = {}
+        self._embedding_cache: Any = None
         try:
             os.chmod(self.path, 0o600)
         except FileNotFoundError:
@@ -198,6 +202,9 @@ class Database:
             self.conn.execute("PRAGMA user_version=3")
 
     def close(self) -> None:
+        self._search_docs_cache.clear()
+        self._searchable_count_cache.clear()
+        self._embedding_cache = None
         self.conn.close()
 
     def __enter__(self) -> "Database":
@@ -206,10 +213,17 @@ class Database:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def cache_version(self) -> tuple[int, int, int]:
+        data_version = int(self.conn.execute("PRAGMA data_version").fetchone()[0])
+        return (data_version, self._local_write_version, self.conn.total_changes)
+
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        with self.conn:
-            yield self.conn
+        try:
+            with self.conn:
+                yield self.conn
+        finally:
+            self._local_write_version += 1
 
     def upsert_asset(self, asset: dict[str, Any]) -> None:
         previous = self.get_asset(asset["id"])
@@ -473,6 +487,32 @@ class Database:
         result["data"] = json.loads(result.pop("data_json"))
         return result
 
+    def active_artifacts_batch(self, asset_ids: list[str], kind: str) -> dict[str, dict[str, Any]]:
+        if not asset_ids:
+            return {}
+        artifacts: dict[str, dict[str, Any]] = {}
+        unique_ids = list(dict.fromkeys(asset_ids))
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"""
+                SELECT r.* FROM artifacts r JOIN assets a ON a.id=r.asset_id
+                WHERE a.id IN ({placeholders}) AND r.kind=? AND r.is_active=1
+                  AND r.input_sha256=a.sha256 AND a.is_available=1
+                ORDER BY r.id DESC
+                """,
+                [*chunk, kind],
+            )
+            for row in rows:
+                asset_id = row["asset_id"]
+                if asset_id in artifacts:
+                    continue
+                result = dict(row)
+                result["data"] = json.loads(result.pop("data_json"))
+                artifacts[asset_id] = result
+        return artifacts
+
     def rebuild_search_doc(self, asset_id: str) -> None:
         asset = self.get_asset(asset_id)
         if asset is None or not asset["is_available"]:
@@ -533,22 +573,53 @@ class Database:
             )
         )
 
-    def searchable_count(self, *, include_unindexed: bool = False, asset_type: str | None = None) -> int:
+    def cached_search_docs(
+        self,
+        *,
+        include_unindexed: bool = False,
+        version: tuple[int, int, int] | None = None,
+    ) -> tuple[dict[str, sqlite3.Row], list[tuple[str, str, str]]]:
+        current = version if version is not None else self.cache_version()
+        cached = self._search_docs_cache.get(include_unindexed)
+        if cached is not None and cached[0] == current:
+            return cached[1], cached[2]
+        rows = self.search_docs(include_unindexed=include_unindexed)
+        documents_by_id = {row["asset_id"]: row for row in rows}
+        docs_tuples = [(row["asset_id"], row["search_text"], row["asset_type"]) for row in rows]
+        self._search_docs_cache[include_unindexed] = (current, documents_by_id, docs_tuples)
+        return documents_by_id, docs_tuples
+
+    def searchable_count(
+        self,
+        *,
+        include_unindexed: bool = False,
+        asset_type: str | None = None,
+        version: tuple[int, int, int] | None = None,
+    ) -> int:
+        current = version if version is not None else self.cache_version()
+        key = (include_unindexed, asset_type)
+        cached = self._searchable_count_cache.get(key)
+        if cached is not None and cached[0] == current:
+            return cached[1]
         if not include_unindexed:
             if asset_type is None:
                 sql = "SELECT COUNT(*) FROM assets a JOIN search_docs d ON a.id=d.asset_id WHERE a.is_available=1"
-                return int(self.conn.execute(sql).fetchone()[0])
-            sql = "SELECT COUNT(*) FROM assets a JOIN search_docs d ON a.id=d.asset_id WHERE a.is_available=1 AND d.asset_type=?"
-            return int(self.conn.execute(sql, (asset_type,)).fetchone()[0])
-        if asset_type is None:
-            return int(self.conn.execute("SELECT COUNT(*) FROM assets a WHERE a.is_available=1").fetchone()[0])
-        sql = """
-            SELECT COUNT(*)
-            FROM assets a LEFT JOIN search_docs d ON a.id=d.asset_id
-            WHERE a.is_available=1
-              AND COALESCE(d.asset_type, CASE WHEN json_extract(a.metadata_json, '$.media_type')='video' THEN 'video' ELSE 'other' END) = ?
-        """
-        return int(self.conn.execute(sql, (asset_type,)).fetchone()[0])
+                count = int(self.conn.execute(sql).fetchone()[0])
+            else:
+                sql = "SELECT COUNT(*) FROM assets a JOIN search_docs d ON a.id=d.asset_id WHERE a.is_available=1 AND d.asset_type=?"
+                count = int(self.conn.execute(sql, (asset_type,)).fetchone()[0])
+        elif asset_type is None:
+            count = int(self.conn.execute("SELECT COUNT(*) FROM assets a WHERE a.is_available=1").fetchone()[0])
+        else:
+            sql = """
+                SELECT COUNT(*)
+                FROM assets a LEFT JOIN search_docs d ON a.id=d.asset_id
+                WHERE a.is_available=1
+                  AND COALESCE(d.asset_type, CASE WHEN json_extract(a.metadata_json, '$.media_type')='video' THEN 'video' ELSE 'other' END) = ?
+            """
+            count = int(self.conn.execute(sql, (asset_type,)).fetchone()[0])
+        self._searchable_count_cache[key] = (current, count)
+        return count
 
     def search_docs_fts(self, fts_query: str, *, asset_type: str | None = None) -> list[sqlite3.Row]:
         return list(
@@ -666,6 +737,47 @@ class Database:
                 item["vector"] = list(values)
             result.append(item)
         return result
+
+    def compatible_embedding_blobs(
+        self,
+        *,
+        model: str,
+        model_revision: str,
+        dimensions: int,
+        image_namespace: str,
+        image_prompt: str,
+        video_namespace: str,
+        video_prompt: str,
+    ) -> list[tuple[str, str, bytes, str]]:
+        rows = self.conn.execute(
+            """
+            SELECT e.asset_id, e.namespace, e.vector,
+                   COALESCE(d.asset_type, CASE WHEN json_extract(a.metadata_json, '$.media_type')='video' THEN 'video' ELSE 'other' END) AS asset_type
+            FROM embeddings e
+            JOIN assets a ON a.id=e.asset_id
+            LEFT JOIN search_docs d ON d.asset_id=a.id
+            WHERE e.is_active=1
+              AND e.input_sha256=a.sha256
+              AND a.is_available=1
+              AND e.model=?
+              AND e.model_revision=?
+              AND e.dimensions=?
+              AND (
+                  (e.namespace=? AND e.prompt_version=?)
+                  OR (e.namespace=? AND e.prompt_version=?)
+              )
+            """,
+            (
+                model,
+                model_revision,
+                dimensions,
+                image_namespace,
+                image_prompt,
+                video_namespace,
+                video_prompt,
+            ),
+        )
+        return [(row[0], row[1], row[2], row[3]) for row in rows]
 
     def record_error(self, asset_id: str | None, stage: str, error: str) -> None:
         with self.transaction() as conn:

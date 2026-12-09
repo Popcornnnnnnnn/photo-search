@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 import sqlite3
 from typing import Any
 
 from .db import Database
 from .qwen import QwenClient
-from .embeddings import EMBEDDING_NAMESPACE, VIDEO_EMBEDDING_NAMESPACE, compatible, embed_query, normalized
+from .embeddings import (
+    DIMENSIONS,
+    EMBEDDING_MODEL,
+    EMBEDDING_NAMESPACE,
+    EMBEDDING_PROMPT,
+    EMBEDDING_REVISION,
+    VIDEO_EMBEDDING_NAMESPACE,
+    VIDEO_EMBEDDING_PROMPT,
+    embed_query,
+    normalized,
+)
 
 LEXICAL_CONFIDENCE_RATIO = 1.5
 FUSION_CANDIDATES = 100
@@ -25,6 +36,231 @@ _STOPWORDS_RE = re.compile(r"帮我找|找一下|之前|那张|一张|那个|视
 _CHUNK_RE = re.compile(r"[A-Za-z0-9_./:+-]{2,}|[\u3400-\u9fff]{2,}")
 _CJK_FULL_RE = re.compile(r"[\u3400-\u9fff]+")
 _IDENT_RE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+|\b[a-z]{1,5}\d{2,}[a-z0-9]*\b")
+_FLOAT32_BOUNDARY_MARGIN = 1e-4
+
+
+@dataclass(slots=True)
+class _EmbeddingIndex:
+    version: tuple[int, int, int]
+    asset_ids: tuple[str, ...]
+    asset_types: tuple[str, ...]
+    asset_ids_set: frozenset[str]
+    asset_to_rows: dict[str, tuple[int, ...]]
+    is_video: Any
+    base_thresholds: Any
+    raw_f32: Any
+    norms_f64: Any
+    inv_norms_f32: Any
+    extreme_norm_mask: Any
+    has_extreme_norms: bool
+    invalid_dim_indices: frozenset[int]
+    invalid_value_indices: frozenset[int]
+    zero_norm_indices: frozenset[int]
+
+
+def _get_embedding_index(db: Database, version: tuple[int, int, int]) -> _EmbeddingIndex:
+    cached = db._embedding_cache
+    if cached is not None and cached.version == version:
+        return cached
+    rows = db.compatible_embedding_blobs(
+        model=EMBEDDING_MODEL,
+        model_revision=EMBEDDING_REVISION,
+        dimensions=DIMENSIONS,
+        image_namespace=EMBEDDING_NAMESPACE,
+        image_prompt=EMBEDDING_PROMPT,
+        video_namespace=VIDEO_EMBEDDING_NAMESPACE,
+        video_prompt=VIDEO_EMBEDDING_PROMPT,
+    )
+    if not rows:
+        index = _EmbeddingIndex(
+            version=version,
+            asset_ids=(),
+            asset_types=(),
+            asset_ids_set=frozenset(),
+            asset_to_rows={},
+            is_video=None,
+            base_thresholds=None,
+            raw_f32=None,
+            norms_f64=None,
+            inv_norms_f32=None,
+            extreme_norm_mask=None,
+            has_extreme_norms=False,
+            invalid_dim_indices=frozenset(),
+            invalid_value_indices=frozenset(),
+            zero_norm_indices=frozenset(),
+        )
+        db._embedding_cache = index
+        return index
+
+    import numpy as np
+
+    n = len(rows)
+    expected_bytes = DIMENSIONS * 4
+    asset_ids_list: list[str] = []
+    namespaces_list: list[str] = []
+    asset_types_list: list[str] = []
+    asset_to_rows_mut: dict[str, list[int]] = {}
+    invalid_dim: set[int] = set()
+    blobs: list[bytes] = []
+    zero_blob = b"\x00" * expected_bytes
+
+    for row_idx, (asset_id, namespace, blob, asset_type) in enumerate(rows):
+        asset_ids_list.append(asset_id)
+        namespaces_list.append(namespace)
+        asset_types_list.append(asset_type)
+        asset_to_rows_mut.setdefault(asset_id, []).append(row_idx)
+        if len(blob) != expected_bytes:
+            invalid_dim.add(row_idx)
+            blobs.append(zero_blob)
+        else:
+            blobs.append(blob)
+
+    raw_f32 = np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(n, DIMENSIONS)
+    norms_f64 = np.empty(n, dtype=np.float64)
+    invalid_val: set[int] = set()
+    zero_norm: set[int] = set()
+
+    for start in range(0, n, 1024):
+        end = min(start + 1024, n)
+        chunk = raw_f32[start:end].astype(np.float64)
+        finite_rows = np.isfinite(chunk).all(axis=1)
+        if not finite_rows.all():
+            for offset in np.flatnonzero(~finite_rows):
+                row_idx = start + int(offset)
+                if row_idx not in invalid_dim:
+                    invalid_val.add(row_idx)
+            chunk = np.where(np.isfinite(chunk), chunk, 0.0)
+        chunk_norms = np.linalg.norm(chunk, axis=1)
+        norms_f64[start:end] = chunk_norms
+        for offset in np.flatnonzero(chunk_norms == 0.0):
+            row_idx = start + int(offset)
+            if row_idx not in invalid_dim and row_idx not in invalid_val:
+                zero_norm.add(row_idx)
+
+    if invalid_val:
+        raw_f32 = raw_f32.copy()
+        for row_idx in invalid_val:
+            raw_f32[row_idx] = 0.0
+
+    safe_norms = np.where(norms_f64 > 0.0, norms_f64, 1.0)
+    inv_norms_f32 = (1.0 / safe_norms).astype(np.float32)
+    extreme_norm_mask = (norms_f64 < 1e-15) | (norms_f64 > 1e15)
+    is_video = np.fromiter(
+        (ns == VIDEO_EMBEDDING_NAMESPACE for ns in namespaces_list),
+        dtype=bool,
+        count=n,
+    )
+    base_thresholds = np.where(
+        is_video,
+        MIN_VIDEO_SIMILARITY,
+        MIN_UNCORROBORATED_VISUAL_SIMILARITY,
+    )
+    asset_ids = tuple(asset_ids_list)
+    index = _EmbeddingIndex(
+        version=version,
+        asset_ids=asset_ids,
+        asset_types=tuple(asset_types_list),
+        asset_ids_set=frozenset(asset_ids),
+        asset_to_rows={aid: tuple(indices) for aid, indices in asset_to_rows_mut.items()},
+        is_video=is_video,
+        base_thresholds=base_thresholds,
+        raw_f32=raw_f32,
+        norms_f64=norms_f64,
+        inv_norms_f32=inv_norms_f32,
+        extreme_norm_mask=extreme_norm_mask,
+        has_extreme_norms=bool(extreme_norm_mask.any()),
+        invalid_dim_indices=frozenset(invalid_dim),
+        invalid_value_indices=frozenset(invalid_val),
+        zero_norm_indices=frozenset(zero_norm),
+    )
+    db._embedding_cache = index
+    return index
+
+
+def _validate_candidates(
+    index: _EmbeddingIndex,
+    candidate_indices: list[int] | None,
+    query_dim: int,
+) -> None:
+    if query_dim != DIMENSIONS:
+        raise ValueError("Query and image embedding dimensions differ")
+    if candidate_indices is None:
+        if index.invalid_dim_indices:
+            raise ValueError("Query and image embedding dimensions differ")
+        if index.invalid_value_indices:
+            raise ValueError("Embedding contains invalid values")
+        if index.zero_norm_indices:
+            raise ValueError("Embedding has zero length")
+        return
+    if index.invalid_dim_indices and any(i in index.invalid_dim_indices for i in candidate_indices):
+        raise ValueError("Query and image embedding dimensions differ")
+    if index.invalid_value_indices and any(i in index.invalid_value_indices for i in candidate_indices):
+        raise ValueError("Embedding contains invalid values")
+    if index.zero_norm_indices and any(i in index.zero_norm_indices for i in candidate_indices):
+        raise ValueError("Embedding has zero length")
+
+
+def _score_embeddings(
+    index: _EmbeddingIndex,
+    candidate_indices: list[int] | None,
+    query_vector: list[float],
+    supported_text_ids: set[str],
+) -> list[dict[str, Any]]:
+    if candidate_indices is not None and not candidate_indices:
+        return []
+    _validate_candidates(index, candidate_indices, len(query_vector))
+
+    import numpy as np
+
+    query_f64 = np.asarray(query_vector, dtype=np.float64)
+    query_f32 = query_f64.astype(np.float32)
+
+    thresholds = index.base_thresholds
+    if supported_text_ids:
+        thresholds = thresholds.copy()
+        for asset_id in supported_text_ids:
+            for row_idx in index.asset_to_rows.get(asset_id, ()):
+                if not index.is_video[row_idx]:
+                    thresholds[row_idx] = MIN_VISUAL_SIMILARITY
+
+    if candidate_indices is None:
+        sims_f32 = (index.raw_f32 @ query_f32) * index.inv_norms_f32
+        verify_mask = (sims_f32 >= thresholds - _FLOAT32_BOUNDARY_MARGIN) | ~np.isfinite(sims_f32)
+        if index.has_extreme_norms:
+            verify_mask |= index.extreme_norm_mask
+        verify_rows = np.flatnonzero(verify_mask)
+        verify_thresholds = thresholds[verify_rows]
+    else:
+        idx_arr = np.asarray(candidate_indices, dtype=np.intp)
+        if len(idx_arr) * 8 >= len(index.asset_ids):
+            sims_f32 = ((index.raw_f32 @ query_f32) * index.inv_norms_f32)[idx_arr]
+        else:
+            sims_f32 = (index.raw_f32[idx_arr] @ query_f32) * index.inv_norms_f32[idx_arr]
+        thresholds = thresholds[idx_arr]
+        verify_mask = (sims_f32 >= thresholds - _FLOAT32_BOUNDARY_MARGIN) | ~np.isfinite(sims_f32)
+        if index.has_extreme_norms:
+            verify_mask |= index.extreme_norm_mask[idx_arr]
+        verify_pos = np.flatnonzero(verify_mask)
+        verify_rows = idx_arr[verify_pos]
+        verify_thresholds = thresholds[verify_pos]
+
+    if len(verify_rows) == 0:
+        return []
+
+    sub = index.raw_f32[verify_rows].astype(np.float64)
+    sub /= index.norms_f64[verify_rows, None]
+    exact_sims = sub @ query_f64
+
+    ranked: list[dict[str, Any]] = []
+    for pos in np.flatnonzero(exact_sims >= verify_thresholds):
+        row_idx = int(verify_rows[pos])
+        similarity = float(exact_sims[pos])
+        ranked.append({
+            "asset_id": index.asset_ids[row_idx],
+            "score": similarity,
+            "visual_similarity": similarity,
+        })
+    return ranked
 
 
 def text_coverage(query: str, text: str) -> float:
@@ -171,6 +407,7 @@ def search(
     identifiers = _IDENT_RE.findall(query_lower)
     fts_query = fts_candidate_query(query_lower, terms, identifiers, requested_types)
 
+    cache_version = db.cache_version()
     use_fts = False
     documents: dict[str, Any] = {}
     searchable_count = 0
@@ -178,19 +415,26 @@ def search(
         try:
             fts_rows = db.search_docs_fts(fts_query, asset_type=asset_type)
             documents = {row["asset_id"]: row for row in fts_rows}
-            searchable_count = db.searchable_count(include_unindexed=hybrid, asset_type=asset_type)
+            searchable_count = db.searchable_count(
+                include_unindexed=hybrid,
+                asset_type=asset_type,
+                version=cache_version,
+            )
             use_fts = True
         except sqlite3.OperationalError:
             use_fts = False
 
     if not use_fts:
-        documents = {
-            row["asset_id"]: row for row in db.search_docs(include_unindexed=hybrid)
-            if asset_type is None or row["asset_type"] == asset_type
-        }
+        all_documents, all_docs = db.cached_search_docs(include_unindexed=hybrid, version=cache_version)
+        if asset_type is None:
+            documents = all_documents
+            docs = all_docs
+        else:
+            docs = [doc for doc in all_docs if doc[2] == asset_type]
+            documents = {doc[0]: all_documents[doc[0]] for doc in docs}
         searchable_count = len(documents)
-
-    docs = [(row["asset_id"], row["search_text"], row["asset_type"]) for row in documents.values()]
+    else:
+        docs = [(row["asset_id"], row["search_text"], row["asset_type"]) for row in documents.values()]
     lexical: list[dict[str, Any]] = []
     for asset_id, score, matched_terms, coverage in score_lexical_docs(
         query, terms, sorted(requested_types), docs
@@ -218,61 +462,46 @@ def search(
     plan["embedding_count"] = 0
     plan["searchable_count"] = searchable_count
     if hybrid:
-        all_embeddings = (
-            db.active_embeddings(EMBEDDING_NAMESPACE, decode_vectors=False)
-            + db.active_embeddings(VIDEO_EMBEDDING_NAMESPACE, decode_vectors=False)
-        )
-        if use_fts:
+        index = _get_embedding_index(db, cache_version)
+        if not index.asset_ids:
+            vector_indices: list[int] | None = []
+            vector_count = 0
+        elif use_fts:
             if asset_type is None:
-                vectors = [row for row in all_embeddings if compatible(row)]
+                vector_indices = None
+                vector_count = len(index.asset_ids)
             else:
-                allowed_ids = db.available_asset_ids(asset_type=asset_type)
-                vectors = [row for row in all_embeddings if compatible(row) and row["asset_id"] in allowed_ids]
+                vector_indices = [i for i, kind in enumerate(index.asset_types) if kind == asset_type]
+                vector_count = len(vector_indices)
         else:
-            vectors = [row for row in all_embeddings if compatible(row) and row["asset_id"] in documents]
-        plan["embedding_count"] = len(vectors)
-        if vectors:
+            if asset_type is None and index.asset_ids_set <= documents.keys():
+                vector_indices = None
+                vector_count = len(index.asset_ids)
+            else:
+                vector_indices = [i for i, aid in enumerate(index.asset_ids) if aid in documents]
+                vector_count = len(vector_indices)
+        plan["embedding_count"] = vector_count
+        if vector_count:
             try:
                 query_vector = normalized(list(embed_query(query)))
-                ranked = []
-                if use_fts and not identifiers:
-                    candidates = vectors
+                if not identifiers:
+                    candidate_indices = vector_indices
                 elif use_fts:
-                    candidates = [
-                        row for row in vectors
-                        if row["asset_id"] in documents
-                        and all(token in documents[row["asset_id"]]["search_text"].lower() for token in identifiers)
-                    ]
+                    allowed_set = None if vector_indices is None else {index.asset_ids[i] for i in vector_indices}
+                    candidate_indices = []
+                    for aid, doc in documents.items():
+                        if allowed_set is not None and aid not in allowed_set:
+                            continue
+                        text_lower = doc["search_text"].lower()
+                        if all(token in text_lower for token in identifiers):
+                            candidate_indices.extend(index.asset_to_rows.get(aid, ()))
                 else:
-                    candidates = [row for row in vectors if all(
-                        token in documents[row["asset_id"]]["search_text"].lower() for token in identifiers
-                    )]
-                if candidates:
-                    # Keep SQLite's packed float32 buffers until the numeric operation;
-                    # expanding every component into Python floats dominates warm searches.
-                    import numpy as np
-
-                    if any(len(row["vector"]) != len(query_vector) * 4 for row in candidates):
-                        raise ValueError("Query and image embedding dimensions differ")
-                    # float64 preserves the precision of the former Python scalar path.
-                    matrix = np.frombuffer(b"".join(row["vector"] for row in candidates), dtype=np.float32)
-                    matrix = matrix.reshape(len(candidates), len(query_vector)).astype(np.float64)
-                    if not np.isfinite(matrix).all():
-                        raise ValueError("Embedding contains invalid values")
-                    norms = np.linalg.norm(matrix, axis=1)
-                    if (norms == 0).any():
-                        raise ValueError("Embedding has zero length")
-                    matrix /= norms[:, None]
-                    similarities = matrix @ np.asarray(query_vector)
-                    thresholds = np.asarray([
-                        MIN_VIDEO_SIMILARITY if row["namespace"] == VIDEO_EMBEDDING_NAMESPACE
-                        else MIN_VISUAL_SIMILARITY if row["asset_id"] in supported_text_ids
-                        else MIN_UNCORROBORATED_VISUAL_SIMILARITY for row in candidates
-                    ])
-                    for index in np.flatnonzero(similarities >= thresholds):
-                        similarity = float(similarities[index])
-                        ranked.append({"asset_id": candidates[index]["asset_id"], "score": similarity,
-                                       "visual_similarity": similarity})
+                    row_iter = range(len(index.asset_ids)) if vector_indices is None else vector_indices
+                    candidate_indices = [
+                        i for i in row_iter
+                        if all(token in documents[index.asset_ids[i]]["search_text"].lower() for token in identifiers)
+                    ]
+                ranked = _score_embeddings(index, candidate_indices, query_vector, supported_text_ids)
                 ranked.sort(key=lambda item: (-item["score"], item["asset_id"]))
                 eligible = strong_text_ids | {item["asset_id"] for item in ranked}
                 results = [item for item in merge_rankings(lexical, ranked, FUSION_CANDIDATES)
@@ -287,10 +516,15 @@ def search(
             for row in db.search_docs_by_ids(missing_ids, include_unindexed=hybrid, asset_type=asset_type):
                 documents[row["asset_id"]] = row
 
+    top_results = results[:limit]
+    artifacts_by_id = db.active_artifacts_batch(
+        [result["asset_id"] for result in top_results],
+        "annotation",
+    )
     output = []
-    for result in results[:limit]:
+    for result in top_results:
         row = documents[result["asset_id"]]
-        artifact = db.active_artifact(row["asset_id"], "annotation")
+        artifact = artifacts_by_id.get(row["asset_id"])
         output.append({
             **result,
             "asset_type": row["asset_type"], "short_caption": row["short_caption"],
