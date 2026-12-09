@@ -3,13 +3,13 @@
     <channel>
         <title>Photo Search</title>
         <item>
-            <title>0.1.0-alpha.2</title>
-            <pubDate>Wed, 09 Dec 2026 12:57:25 +0800</pubDate>
-            <sparkle:version>104</sparkle:version>
-            <sparkle:shortVersionString>0.1.0-alpha.2</sparkle:shortVersionString>
+            <title>0.1.0-alpha.3</title>
+            <pubDate>Wed, 09 Dec 2026 13:26:45 +0800</pubDate>
+            <sparkle:version>108</sparkle:version>
+            <sparkle:shortVersionString>0.1.0-alpha.3</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/Popcornnnnnnnn/photo-search/releases/download/v0.1.0-alpha.2/PhotoSearch-v0.1.0-alpha.2.dmg" length="8797737" type="application/octet-stream" sparkle:edSignature="8B055TYLw5JZPWuvQl+6TZ75jQXVZHbPj7apfhHhlj6xFCyuDqn8nNx8vB/HZMGhRIwLzc67ipnMwGs92g62Bg=="/>
+            <enclosure url="https://github.com/Popcornnnnnnnn/photo-search/releases/download/v0.1.0-alpha.3/PhotoSearch-v0.1.0-alpha.3.dmg" length="8807267" type="application/octet-stream" sparkle:edSignature="dASliJDpNU4bNuByQ0nh2nJ0CH84/zOj1vE0Ujf12L5d7CxNj5Bm3VD093ZSbEcxjdF1mzrWqEb1NHSXbn1qAA=="/>
         </item>
     </channel>
 </rss>
