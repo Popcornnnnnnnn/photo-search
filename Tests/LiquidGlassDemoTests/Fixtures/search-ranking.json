@@ -69,6 +69,16 @@
         {"id": "similar", "caption": "高架水泥柱旁的骑行者", "similarity": 0.9}
       ],
       "expected": ["exact", "similar"]
+    },
+    {
+      "id": "conversational-filler-lexical",
+      "query": "在新疆晚上对着矿泉水拍照的一张照片",
+      "hybrid": false,
+      "assets": [
+        {"id": "match", "caption": "新疆维吾尔自治区 晚上 手持两瓶红盖矿泉水"},
+        {"id": "noise", "caption": "一张普通的室内拍照照片"}
+      ],
+      "expected": ["match"]
     }
   ]
 }

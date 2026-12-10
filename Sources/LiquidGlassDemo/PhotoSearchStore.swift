@@ -418,12 +418,14 @@ enum PhotoSearchDatabase {
 
     private static func indexedPhoto(from row: Row) -> IndexedPhoto {
         let annotationJSON: String? = row["data_json"]
+        let metadataJSON: String = row["metadata_json"]
         return IndexedPhoto(
             id: row["id"], thumbnailPath: row["thumbnail_path"], filePath: row["file_path"],
             filename: row["filename"], capturedAt: row["captured_at"], width: row["width"],
             height: row["height"], assetType: row["asset_type"], shortCaption: row["short_caption"],
             model: row["model"], annotation: PhotoAnnotation.decode(annotationJSON),
-            durationSeconds: IndexedPhoto.videoDuration(from: row["metadata_json"])
+            durationSeconds: IndexedPhoto.videoDuration(from: metadataJSON),
+            locationDisplayName: IndexedPhoto.locationDisplayName(from: metadataJSON)
         )
     }
 

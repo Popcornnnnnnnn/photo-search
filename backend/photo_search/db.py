@@ -5,7 +5,7 @@ import os
 import sqlite3
 from array import array
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -109,11 +109,219 @@ CREATE TABLE IF NOT EXISTS sync_published (
     content_hash TEXT NOT NULL,
     seq INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS geo_cache (
+    cell_key TEXT PRIMARY KEY,
+    latitude REAL NOT NULL,
+    longitude REAL NOT NULL,
+    data_json TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 """
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def parse_local_capture_time(
+    captured_at: str | None,
+    *,
+    tz: tzinfo | None = None,
+) -> datetime | None:
+    """Parse an ISO-8601 capture timestamp into local wall-clock time.
+
+    Apple Photos exports UTC timestamps ending with `Z`, which are converted to
+    the host's local timezone (or `tz` when provided). Timestamps that already
+    carry a non-UTC offset keep their recorded wall-clock offset unless `tz` is
+    passed explicitly.
+    """
+    if not captured_at or not isinstance(captured_at, str):
+        return None
+    text = captured_at.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if tz is not None:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=tz)
+        return dt.astimezone(tz)
+    if dt.tzinfo is not None:
+        if dt.utcoffset() == timedelta(0):
+            return dt.astimezone()
+        return dt
+    return dt
+
+
+def _time_of_day_terms(hour: int) -> tuple[str, ...]:
+    if hour < 5:
+        return ("凌晨", "深夜", "晚上", "夜间")
+    if hour < 7:
+        return ("清晨", "早上", "早晨")
+    if hour < 9:
+        return ("早上", "早晨", "上午")
+    if hour < 12:
+        return ("上午", "白天")
+    if hour < 14:
+        return ("中午", "白天")
+    if hour < 17:
+        return ("下午", "白天")
+    if hour < 19:
+        return ("傍晚", "下午", "黄昏")
+    if hour < 22:
+        return ("晚上", "夜间", "夜晚")
+    return ("晚上", "深夜", "夜间", "夜晚")
+
+
+def _has_time_component(captured_at: str | None) -> bool:
+    if not captured_at or not isinstance(captured_at, str):
+        return False
+    text = captured_at.strip()
+    return ("T" in text or "t" in text or " " in text)
+
+
+def capture_time_terms(
+    captured_at: str | None,
+    *,
+    tz: tzinfo | None = None,
+) -> list[str]:
+    """Derive local calendar and time-of-day search terms from `captured_at`."""
+    dt = parse_local_capture_time(captured_at, tz=tz)
+    if dt is None:
+        return []
+    terms = [
+        f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}",
+        f"{dt.year}年{dt.month}月{dt.day}日",
+        f"{dt.year}年{dt.month}月",
+        f"{dt.year}年",
+        f"{dt.month}月",
+    ]
+    if _has_time_component(captured_at):
+        terms.append(f"{dt.hour:02d}:{dt.minute:02d}")
+        terms.extend(_time_of_day_terms(dt.hour))
+    return terms
+
+
+def capture_time_summary(
+    captured_at: str | None,
+    *,
+    tz: tzinfo | None = None,
+) -> str:
+    """Derive a concise local date/time-of-day summary line for document embeddings."""
+    dt = parse_local_capture_time(captured_at, tz=tz)
+    if dt is None:
+        return ""
+    if not _has_time_component(captured_at):
+        return f"{dt.year}年{dt.month}月{dt.day}日"
+    tod = " ".join(_time_of_day_terms(dt.hour))
+    return f"{dt.year}年{dt.month}月{dt.day}日 {dt.hour:02d}:{dt.minute:02d} {tod}"
+
+
+_CONTROL_TOKENS = ("<|im_start|>", "<|im_end|>", "<|endoftext|>")
+_MAX_DOC_SUMMARY_CHARS = 1200
+
+
+def _clean_summary_piece(text: str) -> str:
+    cleaned = text
+    for token in _CONTROL_TOKENS:
+        if token in cleaned:
+            cleaned = cleaned.replace(token, " ")
+    return " ".join(cleaned.split()).strip()
+
+
+def build_doc_summary(
+    asset: dict[str, Any] | sqlite3.Row,
+    *,
+    annotation: dict[str, Any] | None = None,
+    ocr: dict[str, Any] | None = None,
+    transcript: dict[str, Any] | None = None,
+    tz: tzinfo | None = None,
+) -> str:
+    """Build a structured text summary (location + local time + VLM/OCR/speech) for `doc-retrieval-v1`."""
+    ann_data = annotation.get("data", annotation) if isinstance(annotation, dict) else {}
+    ocr_data = ocr.get("data", ocr) if isinstance(ocr, dict) else {}
+    tr_data = transcript.get("data", transcript) if isinstance(transcript, dict) else {}
+    if not isinstance(ann_data, dict):
+        ann_data = {}
+    if not isinstance(ocr_data, dict):
+        ocr_data = {}
+    if not isinstance(tr_data, dict):
+        tr_data = {}
+
+    parts: list[str] = []
+    raw_meta = asset["metadata_json"] if "metadata_json" in asset.keys() else "{}"
+    try:
+        meta = json.loads(raw_meta) if isinstance(raw_meta, str) else (raw_meta or {})
+    except (TypeError, ValueError):
+        meta = {}
+    loc = meta.get("location") if isinstance(meta, dict) else None
+    if isinstance(loc, dict):
+        loc_bits: list[str] = []
+        for key in ("country", "admin_area", "city", "district", "place_name", "display_name"):
+            val = loc.get(key)
+            if isinstance(val, str):
+                cleaned = _clean_summary_piece(val)
+                if cleaned:
+                    loc_bits.append(cleaned)
+        if loc_bits:
+            parts.append("地点：" + " ".join(dict.fromkeys(loc_bits)))
+
+    time_str = capture_time_summary(asset["captured_at"], tz=tz)
+    if time_str:
+        parts.append("时间：" + time_str)
+
+    has_content = False
+    short_caption = _clean_summary_piece(str(ann_data.get("short_caption") or ""))
+    if short_caption:
+        parts.append("摘要：" + short_caption)
+        has_content = True
+
+    detailed = _clean_summary_piece(str(ann_data.get("detailed_description") or ""))
+    if detailed:
+        parts.append("描述：" + detailed[:320])
+        has_content = True
+
+    for label, key, limit in (
+        ("场景", "scene", 1),
+        ("物体", "entities", 12),
+        ("动作", "actions", 10),
+        ("主题", "topics", 10),
+    ):
+        value = ann_data.get(key)
+        if isinstance(value, list):
+            items = [_clean_summary_piece(str(item)) for item in value[:limit]]
+            items = [item for item in items if item]
+            if items:
+                parts.append(f"{label}：" + "、".join(dict.fromkeys(items)))
+                has_content = True
+        elif isinstance(value, str):
+            cleaned = _clean_summary_piece(value)
+            if cleaned:
+                parts.append(f"{label}：" + cleaned[:160])
+                has_content = True
+
+    ocr_text = _clean_summary_piece(str(ocr_data.get("text") or ""))
+    if ocr_text:
+        parts.append("文字：" + ocr_text[:200])
+        has_content = True
+
+    speech_text = _clean_summary_piece(str(tr_data.get("text") or ""))
+    if speech_text:
+        parts.append("语音：" + speech_text[:200])
+        has_content = True
+
+    if not has_content:
+        return ""
+    summary = "\n".join(parts)
+    if len(summary) > _MAX_DOC_SUMMARY_CHARS:
+        summary = summary[:_MAX_DOC_SUMMARY_CHARS]
+    return summary
 
 
 def search_values(value: Any) -> Iterator[str]:
@@ -158,7 +366,7 @@ class Database:
 
     def _migrate(self) -> None:
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        if version >= 3:
+        if version >= 4:
             return
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
@@ -204,7 +412,20 @@ class Database:
                 self.conn.execute(
                     "CREATE TABLE IF NOT EXISTS sync_published (asset_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, seq INTEGER NOT NULL)"
                 )
-            self.conn.execute("PRAGMA user_version=3")
+            if version < 4:
+                self.conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS geo_cache (
+                        cell_key TEXT PRIMARY KEY,
+                        latitude REAL NOT NULL,
+                        longitude REAL NOT NULL,
+                        data_json TEXT NOT NULL,
+                        source TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+            self.conn.execute("PRAGMA user_version=4")
 
     def close(self) -> None:
         self._search_docs_cache.clear()
@@ -476,6 +697,9 @@ class Database:
 
             if active and kind == "annotation" and json.loads(asset["metadata_json"]).get("media_type") == "video":
                 conn.execute("UPDATE embeddings SET is_active=0 WHERE asset_id=? AND namespace='video-retrieval-v1'", (asset_id,))
+            if active and kind in ("annotation", "ocr", "transcript", "video-scenes"):
+                conn.execute("UPDATE embeddings SET is_active=0 WHERE asset_id=? AND namespace='doc-retrieval-v1'", (asset_id,))
+                conn.execute("DELETE FROM processing_skips WHERE asset_id=? AND stage='doc-embedding'", (asset_id,))
 
     def active_artifact(self, asset_id: str, kind: str) -> dict[str, Any] | None:
         row = self.conn.execute(
@@ -519,7 +743,51 @@ class Database:
                 artifacts[asset_id] = result
         return artifacts
 
-    def rebuild_search_doc(self, asset_id: str) -> None:
+    def _build_search_doc_fields(
+        self,
+        asset: sqlite3.Row,
+        ocr: dict[str, Any] | None,
+        annotation: dict[str, Any] | None,
+        transcript: dict[str, Any] | None,
+        scenes: dict[str, Any] | None,
+        *,
+        tz: tzinfo | None = None,
+    ) -> tuple[str, str, str]:
+        ocr_data = ocr["data"] if ocr else {}
+        ann_data = annotation["data"] if annotation else {}
+        metadata_obj = json.loads(asset["metadata_json"])
+        searchable_metadata: dict[str, Any] = {}
+        for key, value in metadata_obj.items():
+            if key in {
+                "preview_mtime_ns", "preview_size", "source_modified_at",
+                "preprocess_version", "sampling_strategy",
+                "latitude", "longitude",
+            }:
+                continue
+            if key == "location" and isinstance(value, dict):
+                searchable_metadata["location"] = {
+                    k: v for k, v in value.items()
+                    if k not in {"source", "iso_country_code", "cell_key"}
+                }
+            else:
+                searchable_metadata[key] = value
+        searchable = [
+            asset["filename"],
+            asset["captured_at"] or "",
+            capture_time_terms(asset["captured_at"], tz=tz),
+            searchable_metadata,
+            ocr_data.get("text", ""),
+            transcript["data"].get("text", "") if transcript else "",
+            transcript["data"].get("original_text", "") if transcript else "",
+            scenes["data"].get("chunks", []) if scenes else [],
+            ann_data,
+        ]
+        search_text = "\n".join(search_values(searchable)).lower()
+        asset_type = "video" if metadata_obj.get("media_type") == "video" else str(ann_data.get("asset_type") or "other")
+        short_caption = str(ann_data.get("short_caption") or "")
+        return asset_type, short_caption, search_text
+
+    def rebuild_search_doc(self, asset_id: str, *, tz: tzinfo | None = None) -> None:
         asset = self.get_asset(asset_id)
         if asset is None or not asset["is_available"]:
             return
@@ -529,22 +797,16 @@ class Database:
         scenes = self.active_artifact(asset_id, "video-scenes")
         if ocr is None and annotation is None:
             return
-        ocr_data = ocr["data"] if ocr else {}
-        ann_data = annotation["data"] if annotation else {}
-        searchable = [
-            asset["filename"],
-            asset["captured_at"] or "",
-            {key: value for key, value in json.loads(asset["metadata_json"]).items()
-             if key not in {"preview_mtime_ns", "preview_size", "source_modified_at", "preprocess_version", "sampling_strategy"}},
-            ocr_data.get("text", ""),
-            transcript["data"].get("text", "") if transcript else "",
-            transcript["data"].get("original_text", "") if transcript else "",
-            scenes["data"].get("chunks", []) if scenes else [],
-            ann_data,
-        ]
-        search_text = "\n".join(search_values(searchable)).lower()
-        asset_type = "video" if json.loads(asset["metadata_json"]).get("media_type") == "video" else str(ann_data.get("asset_type") or "other")
-        short_caption = str(ann_data.get("short_caption") or "")
+        asset_type, short_caption, search_text = self._build_search_doc_fields(
+            asset, ocr, annotation, transcript, scenes, tz=tz
+        )
+        previous = self.conn.execute(
+            "SELECT asset_type, short_caption, search_text FROM search_docs WHERE asset_id=?",
+            (asset_id,),
+        ).fetchone()
+        changed = previous is not None and (
+            previous["search_text"] != search_text or previous["short_caption"] != short_caption
+        )
         with self.transaction() as conn:
             conn.execute(
                 """
@@ -563,6 +825,85 @@ class Database:
                 "INSERT INTO search_fts(asset_id, search_text) VALUES (?, ?)",
                 (asset_id, search_text),
             )
+            if changed:
+                conn.execute(
+                    "UPDATE embeddings SET is_active=0 WHERE asset_id=? AND namespace='doc-retrieval-v1'",
+                    (asset_id,),
+                )
+                conn.execute(
+                    "DELETE FROM processing_skips WHERE asset_id=? AND stage='doc-embedding'",
+                    (asset_id,),
+                )
+
+    def rebuild_all_search_docs(self, *, tz: tzinfo | None = None) -> dict[str, int]:
+        """Rebuild `search_docs` and `search_fts` for all indexed available assets.
+
+        Preserves `assets.sha256` and visual embeddings; only writes rows whose
+        derived `search_text`, `short_caption`, or `asset_type` changed.
+        """
+        assets = self.assets()
+        existing_docs = {
+            row["asset_id"]: (row["asset_type"], row["short_caption"], row["search_text"])
+            for row in self.conn.execute("SELECT asset_id, asset_type, short_caption, search_text FROM search_docs")
+        }
+        visited = updated = unchanged = 0
+        for start in range(0, len(assets), 500):
+            chunk = assets[start:start + 500]
+            chunk_ids = [row["id"] for row in chunk]
+            ocr_map = self.active_artifacts_batch(chunk_ids, "ocr")
+            ann_map = self.active_artifacts_batch(chunk_ids, "annotation")
+            tr_map = self.active_artifacts_batch(chunk_ids, "transcript")
+            sc_map = self.active_artifacts_batch(chunk_ids, "video-scenes")
+            writes: list[tuple[str, str, str, str, bool]] = []
+            for asset in chunk:
+                asset_id = asset["id"]
+                ocr = ocr_map.get(asset_id)
+                annotation = ann_map.get(asset_id)
+                if ocr is None and annotation is None:
+                    continue
+                visited += 1
+                asset_type, short_caption, search_text = self._build_search_doc_fields(
+                    asset, ocr, annotation, tr_map.get(asset_id), sc_map.get(asset_id), tz=tz
+                )
+                prev = existing_docs.get(asset_id)
+                if prev == (asset_type, short_caption, search_text):
+                    unchanged += 1
+                    continue
+                writes.append((asset_id, asset_type, short_caption, search_text, prev is not None))
+            if writes:
+                ts = now_iso()
+                with self.transaction() as conn:
+                    for asset_id, asset_type, short_caption, search_text, had_prev in writes:
+                        conn.execute(
+                            """
+                            INSERT INTO search_docs(asset_id, asset_type, short_caption, search_text, updated_at)
+                            VALUES (?, ?, ?, ?, ?)
+                            ON CONFLICT(asset_id) DO UPDATE SET
+                                asset_type=excluded.asset_type,
+                                short_caption=excluded.short_caption,
+                                search_text=excluded.search_text,
+                                updated_at=excluded.updated_at
+                            """,
+                            (asset_id, asset_type, short_caption, search_text, ts),
+                        )
+                        if had_prev:
+                            conn.execute(
+                                "UPDATE embeddings SET is_active=0 WHERE asset_id=? AND namespace='doc-retrieval-v1'",
+                                (asset_id,),
+                            )
+                            conn.execute(
+                                "DELETE FROM processing_skips WHERE asset_id=? AND stage='doc-embedding'",
+                                (asset_id,),
+                            )
+                        updated += 1
+        if updated > 0:
+            # Rebuild FTS5 in one O(N) pass rather than O(N^2) per-row unindexed deletes.
+            with self.transaction() as conn:
+                conn.execute("DELETE FROM search_fts")
+                conn.execute(
+                    "INSERT INTO search_fts(asset_id, search_text) SELECT asset_id, search_text FROM search_docs"
+                )
+        return {"visited": visited, "updated": updated, "unchanged": unchanged}
 
     def search_docs(self, *, include_unindexed: bool = False) -> list[sqlite3.Row]:
         return list(
@@ -754,9 +1095,27 @@ class Database:
         image_prompt: str,
         video_namespace: str,
         video_prompt: str,
+        doc_namespace: str | None = None,
+        doc_prompt: str | None = None,
     ) -> list[tuple[str, str, bytes, str]]:
+        ns_clauses = [
+            "(e.namespace=? AND e.prompt_version=?)",
+            "(e.namespace=? AND e.prompt_version=?)",
+        ]
+        params: list[Any] = [
+            model,
+            model_revision,
+            dimensions,
+            image_namespace,
+            image_prompt,
+            video_namespace,
+            video_prompt,
+        ]
+        if doc_namespace is not None and doc_prompt is not None:
+            ns_clauses.append("(e.namespace=? AND e.prompt_version=?)")
+            params.extend([doc_namespace, doc_prompt])
         rows = self.conn.execute(
-            """
+            f"""
             SELECT e.asset_id, e.namespace, e.vector,
                    COALESCE(d.asset_type, CASE WHEN json_extract(a.metadata_json, '$.media_type')='video' THEN 'video' ELSE 'other' END) AS asset_type
             FROM embeddings e
@@ -768,20 +1127,9 @@ class Database:
               AND e.model=?
               AND e.model_revision=?
               AND e.dimensions=?
-              AND (
-                  (e.namespace=? AND e.prompt_version=?)
-                  OR (e.namespace=? AND e.prompt_version=?)
-              )
+              AND ({' OR '.join(ns_clauses)})
             """,
-            (
-                model,
-                model_revision,
-                dimensions,
-                image_namespace,
-                image_prompt,
-                video_namespace,
-                video_prompt,
-            ),
+            params,
         )
         return [(row[0], row[1], row[2], row[3]) for row in rows]
 
@@ -845,6 +1193,45 @@ class Database:
                 " AND r.kind='annotation' AND r.is_active=1 AND r.input_sha256=a.sha256"
                 " AND r.producer != 'apple-vision-native')"
             )
+        if not count:
+            sql += " ORDER BY a.captured_at DESC, a.imported_at DESC"
+            if limit is not None:
+                sql += " LIMIT ?"
+                args.append(limit)
+        cursor = self.conn.execute(sql, args)
+        return int(cursor.fetchone()[0]) if count else list(cursor)
+
+    def doc_embedding_pending(
+        self,
+        *,
+        namespace: str,
+        model: str,
+        revision: str,
+        prompt: str,
+        dimensions: int,
+        limit: int | None = None,
+        count: bool = False,
+    ):
+        columns = "COUNT(*)" if count else "a.*"
+        sql = f"""SELECT {columns} FROM assets a
+            JOIN search_docs d ON d.asset_id=a.id
+            WHERE a.is_available=1
+              AND EXISTS (
+                  SELECT 1 FROM artifacts r
+                  WHERE r.asset_id=a.id AND r.is_active=1 AND r.input_sha256=a.sha256
+                    AND (
+                        r.kind='annotation'
+                        OR (r.kind IN ('ocr', 'transcript') AND trim(COALESCE(json_extract(r.data_json, '$.text'), '')) != '')
+                    )
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM embeddings e WHERE e.asset_id=a.id AND e.namespace=?
+                  AND e.model=? AND e.model_revision=? AND e.prompt_version=? AND e.dimensions=?
+                  AND e.input_sha256=a.sha256 AND e.is_active=1
+              )
+              AND NOT EXISTS (SELECT 1 FROM processing_skips s WHERE s.asset_id=a.id AND s.stage='doc-embedding')
+        """
+        args: list[Any] = [namespace, model, revision, prompt, dimensions]
         if not count:
             sql += " ORDER BY a.captured_at DESC, a.imported_at DESC"
             if limit is not None:

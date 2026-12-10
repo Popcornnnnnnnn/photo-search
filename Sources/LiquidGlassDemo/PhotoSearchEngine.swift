@@ -23,6 +23,12 @@ enum PhotoSearchEngine {
     // image vectors. Keep their recall gate separate so they cannot crowd out
     // relevant photos merely by clearing the image threshold.
     private static let minVideoSimilarity = 0.55
+    // Text-encoded structured photo summaries (`doc-retrieval-v1`) share the
+    // text-to-text cosine scale. Calibrated independently against positive
+    // benchmark queries and negative distractors on the live library.
+    private static let minDocSimilarity = 0.56
+    private static let minUncorroboratedDocSimilarity = 0.60
+    private static let minStrongDocSimilarity = 0.65
     private static let lexicalConfidenceRatio = 1.5
     private static let fusionCandidates = 100
     private static let embeddingNamespace = "image-retrieval-v1"
@@ -31,6 +37,8 @@ enum PhotoSearchEngine {
     private static let embeddingPrompt = "official-wrapper-393e2978:document-default-v1"
     private static let videoEmbeddingNamespace = "video-retrieval-v1"
     private static let videoEmbeddingPrompt = "official-wrapper-393e2978:video-summary-v1"
+    private static let docEmbeddingNamespace = "doc-retrieval-v1"
+    private static let docEmbeddingPrompt = "official-wrapper-393e2978:doc-summary-v1"
     private static let embeddingDimensions = 2048
     private static let visualRefinementMargin: Float = 1e-4
 
@@ -48,7 +56,7 @@ enum PhotoSearchEngine {
         }
 
         let queryLower = trimmed.lowercased()
-        let terms = fallbackTerms(trimmed).filter { $0.count >= 2 }
+        let terms = queryTerms(trimmed)
         let identifiers = identifierPattern.flatMap { matches($0, in: queryLower) } ?? []
         let ftsQuery = ftsCandidateQuery(queryLower: queryLower, terms: terms, identifiers: identifiers)
 
@@ -86,6 +94,7 @@ enum PhotoSearchEngine {
                         db: db,
                         lexical: lexical,
                         ranked: [],
+                        docRanked: [],
                         visualSearchRan: false,
                         documentsByID: documentsByID,
                         stats: stats,
@@ -135,9 +144,10 @@ enum PhotoSearchEngine {
             )
 
             var ranked: [VisualMatch] = []
+            var docRanked: [VisualMatch] = []
             var visualSearchRan = false
             if let queryVector, !queryVector.isEmpty, let matrix = snapshot.embeddings {
-                (ranked, visualSearchRan) = try rankVisualMatches(
+                (ranked, docRanked, visualSearchRan) = try rankVisualMatches(
                     queryVector: queryVector,
                     matrix: matrix,
                     snapshot: snapshot,
@@ -153,6 +163,7 @@ enum PhotoSearchEngine {
                 db: db,
                 lexical: lexical,
                 ranked: ranked,
+                docRanked: docRanked,
                 visualSearchRan: visualSearchRan,
                 documentsByID: snapshot.documentsByID,
                 stats: stats,
@@ -174,6 +185,7 @@ enum PhotoSearchEngine {
         db: Database,
         lexical: [Match],
         ranked: [VisualMatch],
+        docRanked: [VisualMatch],
         visualSearchRan: Bool,
         documentsByID: [String: Document],
         stats: PhotoLibraryStats,
@@ -186,15 +198,17 @@ enum PhotoSearchEngine {
         )
         let ordered: [Ranked]
         if visualSearchRan {
-            let eligible = strongTextIDs.union(ranked.map(\.assetID))
-            ordered = mergeRankings(lexical: lexical, visual: ranked, limit: fusionCandidates)
+            let eligible = strongTextIDs
+                .union(ranked.map(\.assetID))
+                .union(docRanked.map(\.assetID))
+            ordered = mergeRankings(lexical: lexical, visual: ranked, doc: docRanked, limit: fusionCandidates)
                 .filter { eligible.contains($0.assetID) }
         } else {
             ordered = lexical
                 .filter { strongTextIDs.contains($0.document.assetID) }
                 .map {
                     Ranked(assetID: $0.document.assetID, textCoverage: $0.textCoverage,
-                           visualSimilarity: nil)
+                           visualSimilarity: nil, docSimilarity: nil)
                 }
         }
 
@@ -217,14 +231,20 @@ enum PhotoSearchEngine {
         }
         let photos = limited.compactMap { result -> IndexedPhoto? in
             guard documentsByID[result.assetID] != nil, var photo = hydrated[result.assetID] else { return nil }
-            photo.matchEvidence = PhotoMatchEvidence(textMatched: result.textCoverage > 0,
-                                                      visualMatched: result.visualSimilarity != nil,
-                                                      isVideo: photo.isVideo)
+            photo.matchEvidence = PhotoMatchEvidence(
+                textMatched: result.textCoverage > 0,
+                visualMatched: result.visualSimilarity != nil || result.docSimilarity != nil,
+                isVideo: photo.isVideo
+            )
             return photo
         }
         let status: MatchStatus = limited.isEmpty
             ? .none
-            : (limited[0].textCoverage >= 0.8 || (limited[0].visualSimilarity ?? 0) >= 0.5)
+            : (
+                limited[0].textCoverage >= 0.8
+                || (limited[0].visualSimilarity ?? 0) >= 0.5
+                || (limited[0].docSimilarity ?? 0) >= minStrongDocSimilarity
+            )
                 ? .matches : .possible
 
         return PhotoSearchDatabase.Output(
@@ -654,9 +674,11 @@ enum PhotoSearchEngine {
                                             guard score > 0 else { continue }
 
                                             let textCoverage: Double
-                                            if coverage.posCount == 0 {
-                                                let qHit = plan.queryPID.map { seenBase[$0] == curEpoch } ?? false
-                                                textCoverage = qHit ? 1.0 : 0.0
+                                            let qHit = plan.queryPID.map { seenBase[$0] == curEpoch } ?? false
+                                            if qHit {
+                                                textCoverage = 1.0
+                                            } else if coverage.posCount == 0 {
+                                                textCoverage = 0.0
                                             } else if coverage.posMask != 0 {
                                                 var hitMask: UInt64 = 0
                                                 for (pid, spanMask) in plan.coverageSmallPIDs where seenBase[pid] == curEpoch {
@@ -768,9 +790,11 @@ enum PhotoSearchEngine {
                                         guard score > 0 else { continue }
 
                                         let textCoverage: Double
-                                        if coverage.posCount == 0 {
-                                            let qHit = plan.queryPID.map(isHit) ?? false
-                                            textCoverage = qHit ? 1.0 : 0.0
+                                        let qHit = plan.queryPID.map(isHit) ?? false
+                                        if qHit {
+                                            textCoverage = 1.0
+                                        } else if coverage.posCount == 0 {
+                                            textCoverage = 0.0
                                         } else if coverage.posMask != 0 {
                                             var hitMask: UInt64 = 0
                                             for (pid, spanMask) in plan.coverageSmallPIDs where isHit(pid) {
@@ -816,11 +840,18 @@ enum PhotoSearchEngine {
         let assetID: String
         let textCoverage: Double
         let visualSimilarity: Double?
+        let docSimilarity: Double?
+    }
+
+    private enum VectorKind: UInt8 {
+        case image
+        case video
+        case doc
     }
 
     private struct EmbeddingMatrix {
         let assetIDs: [String]
-        let minimumSimilarities: [Float]
+        let kinds: [VectorKind]
         let normalizedVectors: [Float]
         let count: Int
     }
@@ -830,6 +861,7 @@ enum PhotoSearchEngine {
         var score: Double = 0
         var textCoverage: Double = 0
         var visualSimilarity: Double?
+        var docSimilarity: Double?
     }
 
     private final class Snapshot: NSObject {
@@ -908,7 +940,7 @@ enum PhotoSearchEngine {
         let storage = NSCache<NSString, Snapshot>()
         init() {
             storage.countLimit = 1
-            storage.totalCostLimit = 256 * 1024 * 1024
+            storage.totalCostLimit = 512 * 1024 * 1024
         }
     }
     private static let cache = Cache()
@@ -972,6 +1004,7 @@ enum PhotoSearchEngine {
             WHERE e.model = ? AND e.model_revision = ? AND e.dimensions = ?
               AND e.is_active = 1
               AND ((e.namespace = ? AND e.prompt_version = ?)
+                OR (e.namespace = ? AND e.prompt_version = ?)
                 OR (e.namespace = ? AND e.prompt_version = ?))
               AND e.input_sha256 = a.sha256 AND a.is_available = 1
             """, arguments: [
@@ -982,21 +1015,21 @@ enum PhotoSearchEngine {
                 embeddingPrompt,
                 videoEmbeddingNamespace,
                 videoEmbeddingPrompt,
+                docEmbeddingNamespace,
+                docEmbeddingPrompt,
             ])
 
         let expectedByteCount = embeddingDimensions * MemoryLayout<Float>.size
         let reserveCount = max(expectedCount, 0)
         var assetIDs: [String] = []
-        var minimumSimilarities: [Float] = []
+        var kinds: [VectorKind] = []
         var normalizedVectors: [Float] = []
         if reserveCount > 0 {
             assetIDs.reserveCapacity(reserveCount)
-            minimumSimilarities.reserveCapacity(reserveCount)
+            kinds.reserveCapacity(reserveCount)
             normalizedVectors.reserveCapacity(reserveCount * embeddingDimensions)
         }
 
-        let minImageF32 = Float(minVisualSimilarity)
-        let minVideoF32 = Float(minVideoSimilarity)
         var scratch = [Float](repeating: 0, count: embeddingDimensions)
         var rowIndex = 0
 
@@ -1027,17 +1060,22 @@ enum PhotoSearchEngine {
 
             let assetID: String = row[0]
             let namespace: String = row[2]
+            let kind: VectorKind = switch namespace {
+            case videoEmbeddingNamespace: .video
+            case docEmbeddingNamespace: .doc
+            default: .image
+            }
             assetIDs.append(assetID)
-            minimumSimilarities.append(namespace == videoEmbeddingNamespace ? minVideoF32 : minImageF32)
+            kinds.append(kind)
             normalizedVectors.append(contentsOf: scratch)
         }
 
         if assetIDs.isEmpty {
-            return EmbeddingMatrix(assetIDs: [], minimumSimilarities: [], normalizedVectors: [], count: 0)
+            return EmbeddingMatrix(assetIDs: [], kinds: [], normalizedVectors: [], count: 0)
         }
         return EmbeddingMatrix(
             assetIDs: assetIDs,
-            minimumSimilarities: minimumSimilarities,
+            kinds: kinds,
             normalizedVectors: normalizedVectors,
             count: assetIDs.count
         )
@@ -1052,8 +1090,8 @@ enum PhotoSearchEngine {
         interval: DateInterval?,
         identifiers: [String],
         supportedTextIDs: Set<String>
-    ) throws -> (ranked: [VisualMatch], visualSearchRan: Bool) {
-        guard matrix.count > 0 else { return ([], false) }
+    ) throws -> (visual: [VisualMatch], doc: [VisualMatch], visualSearchRan: Bool) {
+        guard matrix.count > 0 else { return ([], [], false) }
         let unfiltered = !needsFilter && identifiers.isEmpty
         var matchingIndices: [Int] = []
         if !unfiltered {
@@ -1077,20 +1115,25 @@ enum PhotoSearchEngine {
                     matchingIndices.append(i)
                 }
             }
-            guard !matchingIndices.isEmpty else { return ([], false) }
+            guard !matchingIndices.isEmpty else { return ([], [], false) }
         }
 
         guard queryVector.count == embeddingDimensions else {
-            return ([], true)
+            return ([], [], true)
         }
 
         let queryDouble = normalizedVector(queryVector.map(Double.init))
         let queryFloat = queryDouble.map(Float.init)
-        let minUncorroboratedF32 = Float(minUncorroboratedVisualSimilarity)
+        let minImageF32 = Float(minVisualSimilarity)
+        let minUncorroboratedImageF32 = Float(minUncorroboratedVisualSimilarity)
         let minVideoF32 = Float(minVideoSimilarity)
+        let minDocF32 = Float(minDocSimilarity)
+        let minUncorroboratedDocF32 = Float(minUncorroboratedDocSimilarity)
 
         var workspace = [Double](repeating: 0, count: embeddingDimensions)
-        var ranked: [VisualMatch] = []
+        var visualBest: [String: Double] = [:]
+        var videoBest: [String: Double] = [:]
+        var docBest: [String: Double] = [:]
 
         try matrix.normalizedVectors.withUnsafeBufferPointer { matrixBuf in
             let matrixBase = matrixBuf.baseAddress!
@@ -1104,23 +1147,39 @@ enum PhotoSearchEngine {
                         @inline(__always)
                         func refineAndAppend(index i: Int, simF32: Float) {
                             let assetID = matrix.assetIDs[i]
-                            let baseMinF32 = matrix.minimumSimilarities[i]
-                            // Partial text evidence can support an image synonym match.
-                            // Without it, require a stronger signal than the base gate.
+                            let kind = matrix.kinds[i]
                             let corroborated = supportedTextIDs.contains(assetID)
-                            let minSimF32 = corroborated ? baseMinF32 : max(baseMinF32, minUncorroboratedF32)
+                            let minSimF32: Float
+                            let minSimDouble: Double
+                            switch kind {
+                            case .video:
+                                minSimF32 = minVideoF32
+                                minSimDouble = minVideoSimilarity
+                            case .doc:
+                                minSimF32 = corroborated ? minDocF32 : minUncorroboratedDocF32
+                                minSimDouble = corroborated ? minDocSimilarity : minUncorroboratedDocSimilarity
+                            case .image:
+                                minSimF32 = corroborated ? minImageF32 : minUncorroboratedImageF32
+                                minSimDouble = corroborated ? minVisualSimilarity : minUncorroboratedVisualSimilarity
+                            }
                             guard simF32.isFinite, simF32 >= minSimF32 - visualRefinementMargin else { return }
 
-                            let baseMinDouble = baseMinF32 == minVideoF32 ? minVideoSimilarity : minVisualSimilarity
-                            let minSimDouble = corroborated
-                                ? baseMinDouble
-                                : max(baseMinDouble, minUncorroboratedVisualSimilarity)
                             var dot = 0.0
                             let vecPtr = matrixBase + (i * embeddingDimensions)
                             vDSP_vspdp(vecPtr, 1, workspaceBase, 1, vDSP_Length(embeddingDimensions))
                             vDSP_dotprD(queryDoubleBase, 1, workspaceBase, 1, &dot, vDSP_Length(embeddingDimensions))
                             guard dot.isFinite, dot >= minSimDouble else { return }
-                            ranked.append(VisualMatch(assetID: assetID, similarity: dot))
+                            switch kind {
+                            case .doc:
+                                if let existing = docBest[assetID], existing >= dot { return }
+                                docBest[assetID] = dot
+                            case .video:
+                                if let existing = videoBest[assetID], existing >= dot { return }
+                                videoBest[assetID] = dot
+                            case .image:
+                                if let existing = visualBest[assetID], existing >= dot { return }
+                                visualBest[assetID] = dot
+                            }
                         }
 
                         if unfiltered {
@@ -1160,12 +1219,35 @@ enum PhotoSearchEngine {
             }
         }
 
-        ranked.sort { lhs, rhs in
+        // Both `video-retrieval-v1` and `doc-retrieval-v1` encode text summaries;
+        // avoid double-counting a video across both semantic RRF lists when it has both.
+        for (assetID, similarity) in videoBest {
+            if let existingDoc = docBest[assetID] {
+                if similarity > existingDoc {
+                    docBest[assetID] = similarity
+                }
+            } else if visualBest[assetID].map({ similarity > $0 }) ?? true {
+                visualBest[assetID] = similarity
+            }
+        }
+
+        var visualRanked: [VisualMatch] = visualBest.map { key, value in
+            VisualMatch(assetID: key, similarity: value)
+        }
+        visualRanked.sort { lhs, rhs in
             lhs.similarity == rhs.similarity
                 ? lhs.assetID < rhs.assetID
                 : lhs.similarity > rhs.similarity
         }
-        return (ranked, true)
+        var docRanked: [VisualMatch] = docBest.map { key, value in
+            VisualMatch(assetID: key, similarity: value)
+        }
+        docRanked.sort { lhs, rhs in
+            lhs.similarity == rhs.similarity
+                ? lhs.assetID < rhs.assetID
+                : lhs.similarity > rhs.similarity
+        }
+        return (visualRanked, docRanked, true)
     }
 
     private static func normalizedVector(_ vector: [Double]) -> [Double] {
@@ -1178,6 +1260,7 @@ enum PhotoSearchEngine {
     private static func mergeRankings(
         lexical: [Match],
         visual: [VisualMatch],
+        doc: [VisualMatch] = [],
         limit: Int
     ) -> [Ranked] {
         var combined: [String: Fused] = [:]
@@ -1194,6 +1277,12 @@ enum PhotoSearchEngine {
             entry.visualSimilarity = item.similarity
             combined[item.assetID] = entry
         }
+        for (rank, item) in doc.prefix(limit).enumerated() {
+            var entry = combined[item.assetID] ?? Fused(assetID: item.assetID)
+            entry.score += 1.0 / Double(60 + rank + 1)
+            entry.docSimilarity = item.similarity
+            combined[item.assetID] = entry
+        }
         var results = Array(combined.values)
         results.sort { lhs, rhs in
             lhs.score == rhs.score ? lhs.assetID < rhs.assetID : lhs.score > rhs.score
@@ -1205,8 +1294,12 @@ enum PhotoSearchEngine {
             results.insert(results.remove(at: index), at: 0)
         }
         return results.map {
-            Ranked(assetID: $0.assetID, textCoverage: $0.textCoverage,
-                   visualSimilarity: $0.visualSimilarity)
+            Ranked(
+                assetID: $0.assetID,
+                textCoverage: $0.textCoverage,
+                visualSimilarity: $0.visualSimilarity,
+                docSimilarity: $0.docSimilarity
+            )
         }
     }
 
@@ -1247,6 +1340,38 @@ enum PhotoSearchEngine {
         return deduped([normalized] + chunks + ngrams)
     }
 
+    private static let standaloneCJKStop = Set(
+        "我你他她它这那有是去来上下中里前后内外年月日号个张只条块件把被给跟和与或也都还就才又再很太最不没对".unicodeScalars
+    )
+
+    static func standaloneCJKTerms(_ text: String) -> [String] {
+        let scalars = Array(text.unicodeScalars)
+        var out: [String] = []
+        for index in scalars.indices {
+            let scalar = scalars[index]
+            guard isCJK(scalar), !standaloneCJKStop.contains(scalar) else { continue }
+            let prevCJK = index > 0 && isCJK(scalars[index - 1])
+            let nextCJK = index + 1 < scalars.count && isCJK(scalars[index + 1])
+            if !prevCJK && !nextCJK {
+                out.append(String(scalar))
+            }
+        }
+        return deduped(out)
+    }
+
+    static func queryTerms(_ query: String) -> [String] {
+        let separated = fillerSeparated(query.lowercased())
+        let cleaned = separated.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if !cleaned.isEmpty {
+            let terms = fallbackTerms(cleaned).filter { $0.count >= 2 }
+            let combined = deduped(terms + standaloneCJKTerms(cleaned))
+            if !combined.isEmpty {
+                return combined
+            }
+        }
+        return fallbackTerms(query).filter { $0.count >= 2 }
+    }
+
     /// Fraction of the query's significant characters that the document covers.
     static func textCoverage(query: String, text: String) -> Double {
         Coverage(query: query).value(in: text)
@@ -1270,7 +1395,9 @@ enum PhotoSearchEngine {
     /// Prepare query terms and covered-position bitmasks once, then reuse across the library.
     private struct Coverage: Sendable {
         let query: String
+        let queryTrimmed: String
         let queryBytes: [UInt8]
+        let queryTrimmedBytes: [UInt8]
         let posCount: Int
         let posMask: UInt64
         let smallTerms: [(String, [UInt8], UInt64)]
@@ -1278,13 +1405,19 @@ enum PhotoSearchEngine {
 
         init(query: String) {
             let lowered = query.lowercased()
+            let trimmed = lowered.trimmingCharacters(in: .whitespacesAndNewlines)
             self.query = lowered
+            self.queryTrimmed = trimmed
             queryBytes = Array(lowered.utf8)
-            let significant = strippedFillers(lowered)
+            queryTrimmedBytes = Array(trimmed.utf8)
+            let significant = fillerSeparated(lowered)
             let values = Array(significant.unicodeScalars)
             let positionIndices = values.indices.filter { isAlphanumeric(values[$0]) }
             posCount = positionIndices.count
-            let fallback = fallbackTerms(significant)
+            let fallback = deduped(
+                fallbackTerms(significant).filter { $0.unicodeScalars.count >= 2 }
+                + standaloneCJKTerms(significant)
+            )
 
             if values.count <= 64 {
                 var mask: UInt64 = 0
@@ -1296,7 +1429,7 @@ enum PhotoSearchEngine {
                 compiled.reserveCapacity(fallback.count)
                 for term in fallback {
                     let termValues = Array(term.unicodeScalars)
-                    guard termValues.count >= 2 && termValues.count <= values.count else { continue }
+                    guard !termValues.isEmpty && termValues.count <= values.count else { continue }
                     var spanMask: UInt64 = 0
                     var index = 0
                     while index <= values.count - termValues.count {
@@ -1324,7 +1457,7 @@ enum PhotoSearchEngine {
                 compiled.reserveCapacity(fallback.count)
                 for term in fallback {
                     let termValues = Array(term.unicodeScalars)
-                    guard termValues.count >= 2 && termValues.count <= values.count else { continue }
+                    guard !termValues.isEmpty && termValues.count <= values.count else { continue }
                     var coveredPositions: Set<Int> = []
                     var index = 0
                     while index <= values.count - termValues.count {
@@ -1346,6 +1479,9 @@ enum PhotoSearchEngine {
         }
 
         func value(in text: String) -> Double {
+            if !queryTrimmed.isEmpty && text.contains(queryTrimmed) {
+                return 1.0
+            }
             guard posCount > 0 else {
                 return text.contains(query) ? 1 : 0
             }
@@ -1372,6 +1508,9 @@ enum PhotoSearchEngine {
         }
 
         func value(inSlice base: UnsafePointer<UInt8>?, count: Int) -> Double {
+            if !queryTrimmedBytes.isEmpty && containsBytes(haystack: base, haystackLen: count, needle: queryTrimmedBytes) {
+                return 1.0
+            }
             guard posCount > 0 else {
                 guard !queryBytes.isEmpty else { return 0 }
                 return containsBytes(haystack: base, haystackLen: count, needle: queryBytes) ? 1 : 0
@@ -1399,11 +1538,30 @@ enum PhotoSearchEngine {
         }
     }
 
-    /// Sentence padding dropped before coverage is measured.
-    private static let fillers = ["帮我找", "找一下", "之前", "那张", "一张", "照片", "截图", "图片", "画面", "视频", "那个", "里面", "的", "了"]
+    /// Sentence padding dropped before coverage and lexical term extraction.
+    /// Kept in exact lockstep (including prefix ordering) with `backend/photo_search/search.py`.
+    private static let fillers = [
+        "帮我找", "找一下", "帮我查", "查一下", "搜一下", "有没有", "请问",
+        "那一张", "哪一张", "哪两张", "哪张", "那张", "一张", "这张", "那个", "这个",
+        "的时候", "时候", "之前", "对着", "拍的", "拍照", "拍摄", "拍到",
+        "里面", "里边", "当中", "之中",
+        "视频", "照片", "截图", "图片", "画面",
+        "一下", "在", "的", "了",
+    ]
     private static let fillerScalarSequences: [[Unicode.Scalar]] = fillers.map { Array($0.unicodeScalars) }
+    private static let zaiScalar: Unicode.Scalar = "在"
+    private static let zaiProtectedPrev = Set("现存所实自内外潜健不正仍犹重贵志好".unicodeScalars)
+    private static let zaiProtectedNext = Set("线场校职乎意于世座售途读编逃案握".unicodeScalars)
 
     static func strippedFillers(_ text: String) -> String {
+        replaceFillers(text, with: nil)
+    }
+
+    static func fillerSeparated(_ text: String) -> String {
+        replaceFillers(text, with: " ")
+    }
+
+    private static func replaceFillers(_ text: String, with replacement: Unicode.Scalar?) -> String {
         let scalars = Array(text.unicodeScalars)
         var kept: [Unicode.Scalar] = []
         kept.reserveCapacity(scalars.count)
@@ -1414,10 +1572,17 @@ enum PhotoSearchEngine {
                 let count = fillerScalars.count
                 guard index + count <= scalars.count,
                       scalars[index..<index + count].elementsEqual(fillerScalars) else { continue }
+                if count == 1 && fillerScalars[0] == zaiScalar {
+                    if index > 0 && zaiProtectedPrev.contains(scalars[index - 1]) { continue }
+                    if index + 1 < scalars.count && zaiProtectedNext.contains(scalars[index + 1]) { continue }
+                }
                 consumed = count
                 break
             }
             if consumed > 0 {
+                if let replacement {
+                    kept.append(replacement)
+                }
                 index += consumed
             } else {
                 kept.append(scalars[index])
@@ -1723,9 +1888,11 @@ enum PhotoSearchEngine {
                 let assetID: String = row[0]
                 guard result[assetID] == nil else { continue }
                 let assetType: String = row[1]
+                let metadataJSON: String = row[9]
                 let durationSeconds: Double? = assetType == "video"
-                    ? IndexedPhoto.videoDuration(from: row[9])
+                    ? IndexedPhoto.videoDuration(from: metadataJSON)
                     : nil
+                let locationDisplayName = IndexedPhoto.locationDisplayName(from: metadataJSON)
                 let annotation: PhotoAnnotation? = try row.withUnsafeData(atIndex: 11) { data in
                     guard let data else { return nil }
                     return PhotoAnnotation.decode(data: data, using: annotationDecoder)
@@ -1742,7 +1909,8 @@ enum PhotoSearchEngine {
                     shortCaption: row[2],
                     model: row[10],
                     annotation: annotation,
-                    durationSeconds: durationSeconds
+                    durationSeconds: durationSeconds,
+                    locationDisplayName: locationDisplayName
                 )
             }
             start = end

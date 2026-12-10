@@ -13,7 +13,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from photo_search.db import Database
-from photo_search.embeddings import DIMENSIONS
+from photo_search.embeddings import (
+    DIMENSIONS,
+    DOC_EMBEDDING_NAMESPACE,
+    DOC_EMBEDDING_PROMPT,
+    EMBEDDING_MODEL,
+    EMBEDDING_NAMESPACE,
+    EMBEDDING_REVISION,
+)
 from photo_search.native import NativeHelperError
 from photo_search.search import search
 from photo_search.sync_store import (
@@ -150,7 +157,7 @@ class SyncStoreTests(unittest.TestCase):
 
         migrated = Database(legacy_path)
         try:
-            self.assertEqual(migrated.conn.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertGreaterEqual(migrated.conn.execute("PRAGMA user_version").fetchone()[0], 3)
             row = migrated.get_asset("p1")
             self.assertEqual(row["cloud_identifier"], "")
             migrated.set_sync_state("sync_role", "reader")
@@ -584,3 +591,30 @@ class SyncStoreTests(unittest.TestCase):
             self.reader_db.conn.execute("SELECT COUNT(*) FROM search_fts").fetchone()[0],
             2,
         )
+
+    def test_sync_round_trips_both_image_and_doc_retrieval_embeddings(self):
+        self._add_photo(
+            self.writer_db,
+            "photos-doc-sync",
+            caption="新疆夜间手持矿泉水",
+            cloud_id="CLOUD/DOC1",
+            vec_axis=0,
+        )
+        self.writer_db.upsert_embedding(
+            asset_id="photos-doc-sync",
+            namespace=DOC_EMBEDDING_NAMESPACE,
+            model=EMBEDDING_MODEL,
+            model_revision=EMBEDDING_REVISION,
+            prompt_version=DOC_EMBEDDING_PROMPT,
+            vector=_unit_vec(1),
+        )
+        pushed = sync_push(self.writer_db, sync_dir=self.sync_dir)
+        self.assertEqual(pushed["status"], "pushed_snapshot")
+        pulled = sync_pull(self.reader_db, sync_dir=self.sync_dir, resolve_photos=False)
+        self.assertEqual(pulled["status"], "pulled")
+
+        img_rows = self.reader_db.active_embeddings(EMBEDDING_NAMESPACE)
+        doc_rows = self.reader_db.active_embeddings(DOC_EMBEDDING_NAMESPACE)
+        self.assertEqual([r["asset_id"] for r in img_rows], ["photos-doc-sync"])
+        self.assertEqual([r["asset_id"] for r in doc_rows], ["photos-doc-sync"])
+        self.assertAlmostEqual(doc_rows[0]["vector"][1], 1.0, places=3)

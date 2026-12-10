@@ -950,4 +950,162 @@ import Testing
         let second = try PhotoSearchEngine.search(query: "猫咪", section: .all, databasePath: fixture.path)
         #expect(second.photos.first?.shortCaption == "猫咪新标题")
     }
+
+    @Test func locationDisplayNameParsesFromMetadataAndHydratesInSearchAndBrowse() throws {
+        #expect(IndexedPhoto.locationDisplayName(from: "{}") == nil)
+        #expect(IndexedPhoto.locationDisplayName(from: #"{"location":{"display_name":"上海市 · 静安区 · 静安府"}}"#) == "上海市 · 静安区 · 静安府")
+        #expect(IndexedPhoto.locationDisplayName(from: #"{"location":{"city":"京都市","district":"东山区"}}"#) == "京都市 · 东山区")
+
+        let fixture = try makeFixture()
+        defer { cleanUp(fixture) }
+        try addPhoto(fixture.path, id: "loc-1", caption: "手冲咖啡")
+        let queue = try DatabaseQueue(path: fixture.path)
+        try queue.write { db in
+            let meta = #"{"latitude":31.2304,"longitude":121.4737,"location":{"display_name":"上海市 · 静安区 · 静安府","city":"上海市"}}"#
+            try db.execute(
+                sql: "UPDATE assets SET metadata_json = ? WHERE id = 'loc-1'",
+                arguments: [meta]
+            )
+            try db.execute(
+                sql: "UPDATE search_docs SET search_text = search_text || '\n上海市\n静安区\n静安府\n上海\nshanghai' WHERE asset_id = 'loc-1'"
+            )
+        }
+        try queue.close()
+
+        PhotoSearchEngine.clearCache()
+        let searched = try PhotoSearchEngine.search(query: "上海 咖啡", section: .all, databasePath: fixture.path)
+        #expect(searched.photos.map(\.id) == ["loc-1"])
+        #expect(searched.photos.first?.locationDisplayName == "上海市 · 静安区 · 静安府")
+
+        let browsed = try PhotoSearchDatabase.fetch(section: .all, databasePath: fixture.path)
+        #expect(browsed.photos.first(where: { $0.id == "loc-1" })?.locationDisplayName == "上海市 · 静安区 · 静安府")
+    }
+
+    private func addDocEmbedding(_ path: String, id: String, vector: [Float]) throws {
+        let queue = try DatabaseQueue(path: path)
+        try queue.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO embeddings(
+                        asset_id, namespace, model, model_revision, prompt_version,
+                        input_sha256, dimensions, vector, created_at, is_active
+                    ) VALUES (?, 'doc-retrieval-v1', 'Qwen/Qwen3-VL-Embedding-2B',
+                              '9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda',
+                              'official-wrapper-393e2978:doc-summary-v1', ?, 2048, ?, ?, 1)
+                    """,
+                arguments: [id, id, vector.withUnsafeBufferPointer { Data(buffer: $0) },
+                            "2026-01-01T00:00:00Z"]
+            )
+        }
+        try queue.close()
+    }
+
+    @Test func docRetrievalEmbeddingsHonorThresholdsCorroborationAndThreeWayRRF() throws {
+        let fixture = try makeFixture()
+        defer { cleanUp(fixture) }
+
+        func unitVector(similarity: Double) -> [Float] {
+            var v = [Float](repeating: 0, count: 2048)
+            v[0] = Float(similarity)
+            v[1] = Float((1.0 - similarity * similarity).squareRoot())
+            return v
+        }
+
+        // Uncorroborated doc-retrieval-v1 gate is 0.60 (strong status >= 0.65).
+        try addPhoto(fixture.path, id: "doc-below", caption: "厨房台灯")
+        try addDocEmbedding(fixture.path, id: "doc-below", vector: unitVector(similarity: 0.5999))
+        try addPhoto(fixture.path, id: "doc-possible", caption: "便利店货架")
+        try addDocEmbedding(fixture.path, id: "doc-possible", vector: unitVector(similarity: 0.62))
+        try addPhoto(fixture.path, id: "doc-strong", caption: "新疆夜间买矿泉水")
+        try addDocEmbedding(fixture.path, id: "doc-strong", vector: unitVector(similarity: 0.68))
+
+        // Corroborated doc-retrieval-v1 gate is 0.56 when text_coverage >= 0.25.
+        try addPhoto(fixture.path, id: "doc-corr-below", caption: "新疆 晚上 路口")
+        try addDocEmbedding(fixture.path, id: "doc-corr-below", vector: unitVector(similarity: 0.5599))
+        try addPhoto(fixture.path, id: "doc-corr-above", caption: "新疆 晚上 商店")
+        try addDocEmbedding(fixture.path, id: "doc-corr-above", vector: unitVector(similarity: 0.565))
+
+        // Asset with both image-retrieval-v1 and doc-retrieval-v1 must not duplicate
+        // and ranks first via 3-way RRF agreement.
+        try addPhoto(fixture.path, id: "dual-hit", caption: "新疆 晚上 便利店")
+        try addEmbedding(fixture.path, id: "dual-hit", vector: axisVector(0))
+        try addDocEmbedding(fixture.path, id: "dual-hit", vector: unitVector(similarity: 0.66))
+
+        PhotoSearchEngine.clearCache()
+        let query = "在新疆将一矿里面晚上卖水对着水拍照的一张照片"
+        let out = try PhotoSearchEngine.search(
+            query: query, section: .all, databasePath: fixture.path, queryVector: axisVector(0)
+        )
+        let ids = out.photos.map(\.id)
+        #expect(ids.count == Set(ids).count)
+        #expect(Set(ids) == Set(["dual-hit", "doc-strong", "doc-possible", "doc-corr-above"]))
+        #expect(ids.first == "dual-hit")
+        #expect(out.noticeTitle == "Matches")
+        #expect(out.photos.first(where: { $0.id == "doc-strong" })?.matchEvidence?.visualMatched == true)
+
+        // Unknown identifier must still reject doc-retrieval-v1 even at similarity 1.0.
+        let ident = try PhotoSearchEngine.search(
+            query: "ZXQ_UNSEEN_942761_ERROR", section: .all, databasePath: fixture.path, queryVector: axisVector(0)
+        )
+        #expect(ident.photos.isEmpty)
+    }
+
+    @Test func conversationalFillersAndQueryTermsImproveLongQueries() throws {
+        #expect(PhotoSearchEngine.queryTerms("照片") == ["照片"])
+        #expect(PhotoSearchEngine.queryTerms("拍照") == ["拍照"])
+        let runTerms = PhotoSearchEngine.queryTerms("在上海跑了五公里的 Apple Watch 记录")
+        #expect(runTerms.contains("五公里"))
+        #expect(runTerms.contains("上海"))
+        #expect(!runTerms.contains("在上海"))
+
+        let cov = PhotoSearchEngine.textCoverage(
+            query: "在新疆晚上对着矿泉水拍照的一张照片",
+            text: "新疆维吾尔自治区 晚上 手持两瓶红盖矿泉水"
+        )
+        #expect(cov == 1.0)
+
+        // Bound compounds containing '在' are preserved and exact matches always get 1.0 coverage.
+        #expect(PhotoSearchEngine.queryTerms("现在") == ["现在"])
+        #expect(PhotoSearchEngine.queryTerms("在线") == ["在线"])
+        #expect(PhotoSearchEngine.queryTerms("在线支付").contains("在线"))
+        #expect(PhotoSearchEngine.textCoverage(query: "现在", text: "现在时间") == 1.0)
+        #expect(PhotoSearchEngine.textCoverage(query: "了解", text: "了解更多") == 1.0)
+        #expect(PhotoSearchEngine.textCoverage(query: "目的", text: "旅行目的地") == 1.0)
+
+        // Standalone 1-char CJK content tokens survive filler stripping while function chars do not.
+        #expect(PhotoSearchEngine.queryTerms("对着猫拍照") == ["猫"])
+        #expect(PhotoSearchEngine.queryTerms("我的猫").contains("猫"))
+        #expect(!PhotoSearchEngine.queryTerms("我的猫").contains("我"))
+        #expect(PhotoSearchEngine.textCoverage(query: "对着猫拍照", text: "一只长毛虎斑猫") == 1.0)
+        #expect(PhotoSearchEngine.textCoverage(query: "我的猫", text: "我的订单截图") == 0.0)
+        #expect(PhotoSearchEngine.textCoverage(query: "我的猫", text: "一只橘猫") == 0.5)
+    }
+
+    @Test func videoDualTextEmbeddingsDoNotDoubleVoteAgainstCrossModalPhoto() throws {
+        let fixture = try makeFixture()
+        defer { cleanUp(fixture) }
+
+        func unitVector(similarity: Double) -> [Float] {
+            var v = [Float](repeating: 0, count: 2048)
+            v[0] = Float(similarity)
+            v[1] = Float((1.0 - similarity * similarity).squareRoot())
+            return v
+        }
+
+        // Photo has independent pixel + doc-summary modalities.
+        try addPhoto(fixture.path, id: "photo-cross", caption: "户外风景")
+        try addEmbedding(fixture.path, id: "photo-cross", vector: axisVector(0))
+        try addDocEmbedding(fixture.path, id: "photo-cross", vector: unitVector(similarity: 0.68))
+
+        // Video has both video-retrieval-v1 and doc-retrieval-v1 (both text summaries).
+        try addPhoto(fixture.path, id: "vid-dual", caption: "户外风景", assetType: "video")
+        try addEmbedding(fixture.path, id: "vid-dual", vector: unitVector(similarity: 0.95), video: true)
+        try addDocEmbedding(fixture.path, id: "vid-dual", vector: unitVector(similarity: 0.92))
+
+        PhotoSearchEngine.clearCache()
+        let out = try PhotoSearchEngine.search(
+            query: "雪山日出", section: .all, databasePath: fixture.path, queryVector: axisVector(0)
+        )
+        #expect(out.photos.map(\.id) == ["photo-cross", "vid-dual"])
+    }
 }

@@ -7,14 +7,27 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from photo_search.db import Database
+from datetime import timedelta, timezone
+from photo_search.db import (
+    Database,
+    build_doc_summary,
+    capture_time_summary,
+    capture_time_terms,
+)
 from photo_search.embeddings import (
-    DIMENSIONS, EMBEDDING_MODEL, EMBEDDING_NAMESPACE, EMBEDDING_PROMPT,
-    EMBEDDING_REVISION, index_embeddings,
+    DIMENSIONS, DOC_EMBEDDING_NAMESPACE, DOC_EMBEDDING_PROMPT,
+    EMBEDDING_MODEL, EMBEDDING_NAMESPACE, EMBEDDING_PROMPT,
+    EMBEDDING_REVISION, doc_embedding_count, index_doc_embeddings, index_embeddings,
     VIDEO_EMBEDDING_NAMESPACE, VIDEO_EMBEDDING_PROMPT,
     normalized,
 )
-from photo_search.search import fts_candidate_query, score_lexical_docs, search, text_coverage
+from photo_search.search import (
+    fts_candidate_query,
+    query_terms,
+    score_lexical_docs,
+    search,
+    text_coverage,
+)
 from photo_search.worker import sync_due
 
 
@@ -590,3 +603,345 @@ class SearchTests(unittest.TestCase):
         self.add_photo("cjk-cat-2", "橘色猫咪趴在键盘上", asset_type="photo")
         updated = search(self.db, "猫咪", hybrid=False)
         self.assertEqual({r["asset_id"] for r in updated["results"]}, {"cjk-cat", "cjk-cat-2"})
+
+    def test_local_capture_time_terms_and_summary_cover_all_day_buckets_and_edge_cases(self):
+        cst = timezone(timedelta(hours=8))
+        # 15:37Z -> 23:37 CST (same day late night)
+        late = capture_time_terms("2026-08-17T15:37:37.385Z", tz=cst)
+        self.assertIn("2026-08-17", late)
+        self.assertIn("2026年8月17日", late)
+        self.assertIn("2026年8月", late)
+        self.assertIn("2026年", late)
+        self.assertIn("8月", late)
+        self.assertIn("23:37", late)
+        self.assertIn("晚上", late)
+        self.assertIn("深夜", late)
+
+        # 16:23Z -> 00:23 CST next day (crosses midnight)
+        midnight = capture_time_terms("2026-08-12T16:23:52.726Z", tz=cst)
+        self.assertIn("2026-08-13", midnight)
+        self.assertIn("2026年8月13日", midnight)
+        self.assertIn("00:23", midnight)
+        self.assertIn("凌晨", midnight)
+        self.assertIn("晚上", midnight)
+
+        # Explicit non-UTC offset keeps wall clock time without tz parameter
+        dawn = capture_time_terms("2026-08-17T06:15:00+08:00")
+        self.assertIn("清晨", dawn)
+        self.assertIn("早上", dawn)
+        self.assertIn("06:15", dawn)
+
+        self.assertIn("上午", capture_time_terms("2026-08-17T10:00:00+08:00"))
+        self.assertIn("中午", capture_time_terms("2026-08-17T12:30:00+08:00"))
+        self.assertIn("下午", capture_time_terms("2026-08-17T15:00:00+08:00"))
+        self.assertIn("傍晚", capture_time_terms("2026-08-17T18:00:00+08:00"))
+        self.assertIn("晚上", capture_time_terms("2026-08-17T20:00:00+08:00"))
+
+        self.assertEqual(capture_time_terms(None), [])
+        self.assertEqual(capture_time_terms(""), [])
+        self.assertEqual(capture_time_terms("not-a-timestamp"), [])
+        self.assertEqual(capture_time_summary(None), "")
+        self.assertIn("2026年8月17日 23:37 晚上 深夜", capture_time_summary("2026-08-17T15:37:37.385Z", tz=cst))
+
+        # rebuild_search_doc indexes local time-of-day even when VLM caption omits time
+        self.db.upsert_asset({
+            "id": "xj-night", "source_kind": "file", "source_identifier": "xj-night",
+            "file_path": "/unused.jpg", "thumbnail_path": "/unused.jpg",
+            "sha256": "xj-night", "filename": "xj-night.jpg",
+            "captured_at": "2026-08-17T23:37:37+08:00",
+            "metadata": {
+                "location": {
+                    "country": "中国",
+                    "admin_area": "新疆维吾尔自治区",
+                    "city": "昌吉回族自治州",
+                    "district": "奇台县",
+                    "place_name": "五马场哈萨克族乡",
+                    "display_name": "昌吉回族自治州 · 奇台县 · 五马场哈萨克族乡",
+                }
+            },
+        })
+        self.db.add_artifact(
+            asset_id="xj-night", kind="annotation", producer="test", input_sha256="xj-night",
+            data={"asset_type": "photo", "short_caption": "手持两瓶红盖矿泉水"},
+        )
+        self.db.rebuild_search_doc("xj-night")
+        hit = search(self.db, "在新疆晚上对着矿泉水拍照的一张照片", hybrid=False)
+        self.assertEqual([r["asset_id"] for r in hit["results"]], ["xj-night"])
+
+    def test_build_doc_summary_includes_structured_fields_and_strips_control_tokens(self):
+        asset = {
+            "captured_at": "2026-08-17T23:37:37+08:00",
+            "metadata_json": json.dumps({
+                "location": {
+                    "country": "中国",
+                    "admin_area": "新疆维吾尔自治区",
+                    "city": "昌吉回族自治州",
+                    "district": "奇台县",
+                    "place_name": "五马场哈萨克族乡",
+                }
+            }, ensure_ascii=False),
+        }
+        summary = build_doc_summary(
+            asset,
+            annotation={
+                "short_caption": "手持两瓶矿泉水",
+                "detailed_description": "第一人称俯拍<|im_end|>水泥地面",
+                "scene": "户外水泥地面",
+                "entities": ["矿泉水瓶", "红色瓶盖"],
+                "actions": ["手持水瓶"],
+                "topics": ["日常记录"],
+            },
+            ocr={"text": "经口<|endoftext|>葡萄糖补水液"},
+        )
+        self.assertIn("地点：中国 新疆维吾尔自治区 昌吉回族自治州 奇台县 五马场哈萨克族乡", summary)
+        self.assertIn("时间：2026年8月17日 23:37 晚上 深夜", summary)
+        self.assertIn("摘要：手持两瓶矿泉水", summary)
+        self.assertIn("物体：矿泉水瓶、红色瓶盖", summary)
+        self.assertIn("文字：经口 葡萄糖补水液", summary)
+        self.assertNotIn("<|im_end|>", summary)
+        self.assertNotIn("<|endoftext|>", summary)
+        self.assertEqual(build_doc_summary(asset, annotation=None, ocr=None, transcript=None), "")
+
+    def test_doc_retrieval_v1_thresholds_corroboration_rrf_and_invalidation(self):
+        def unit_vec(sim: float) -> list[float]:
+            return [sim, math.sqrt(max(0.0, 1.0 - sim * sim))] + [0.0] * (DIMENSIONS - 2)
+
+        def add_doc_vec(asset_id: str, sim: float) -> None:
+            self.db.upsert_embedding(
+                asset_id=asset_id, namespace=DOC_EMBEDDING_NAMESPACE,
+                model=EMBEDDING_MODEL, model_revision=EMBEDDING_REVISION,
+                prompt_version=DOC_EMBEDDING_PROMPT, vector=unit_vec(sim),
+            )
+
+        # Uncorroborated doc threshold is 0.60, strong match status is 0.65.
+        self.add_photo("doc-below", "厨房台灯")
+        add_doc_vec("doc-below", 0.59)
+        self.add_photo("doc-possible", "便利店货架")
+        add_doc_vec("doc-possible", 0.62)
+        self.add_photo("doc-strong", "新疆夜间买矿泉水")
+        add_doc_vec("doc-strong", 0.68)
+
+        # Corroborated doc threshold is 0.56 when text_coverage >= 0.25.
+        self.add_photo("doc-corr-below", "新疆 晚上 路口")
+        add_doc_vec("doc-corr-below", 0.55)
+        self.add_photo("doc-corr-above", "新疆 晚上 商店")
+        add_doc_vec("doc-corr-above", 0.57)
+
+        # Multi-vector asset (both image-retrieval-v1 and doc-retrieval-v1) must not duplicate
+        # and should rank ahead via 3-way RRF when both modalities agree.
+        self.add_photo("dual-hit", "新疆 晚上 便利店", axis=0)
+        add_doc_vec("dual-hit", 0.66)
+
+        qvec = [1.0] + [0.0] * (DIMENSIONS - 1)
+        query = "在新疆将一矿里面晚上卖水对着水拍照的一张照片"
+        with patch("photo_search.search.embed_query", return_value=qvec):
+            res = search(self.db, query, limit=20)
+        ids = [r["asset_id"] for r in res["results"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(set(ids), {"dual-hit", "doc-strong", "doc-possible", "doc-corr-above"})
+        self.assertEqual(ids[0], "dual-hit")
+        self.assertEqual(res["plan"]["match_status"], "matches")
+        self.assertEqual(res["plan"]["embedding_count"], 6)
+        by_id = {r["asset_id"]: r for r in res["results"]}
+        self.assertTrue(by_id["doc-strong"]["match_evidence"]["visual_matched"])
+        self.assertAlmostEqual(by_id["doc-strong"]["doc_similarity"], 0.68, places=6)
+
+        # Unknown identifier must still reject doc-retrieval-v1 even at similarity 1.0
+        with patch("photo_search.search.embed_query", return_value=qvec):
+            ident_res = search(self.db, "ZXQ_UNSEEN_942761_ERROR", limit=20)
+        self.assertEqual(ident_res["results"], [])
+
+        # Updating search_text via rebuild_search_doc invalidates stale doc-retrieval-v1
+        # while keeping image-retrieval-v1 active.
+        self.db.add_artifact(
+            asset_id="dual-hit", kind="annotation", producer="test", input_sha256="dual-hit",
+            data={"asset_type": "photo", "short_caption": "新疆 晚上 矿泉水 修订标题"},
+        )
+        self.db.rebuild_search_doc("dual-hit")
+        self.assertEqual(len(self.db.active_embeddings(EMBEDDING_NAMESPACE)), 1)
+        self.assertNotIn("dual-hit", {row["asset_id"] for row in self.db.active_embeddings(DOC_EMBEDDING_NAMESPACE)})
+
+    def test_index_doc_embeddings_backfill_resumes_and_falls_back_on_batch_error(self):
+        self.add_photo("d1", "新疆晚上买矿泉水")
+        self.add_photo("d2", "上海手冲咖啡")
+        # Unannotated asset without search_docs must not be queued for doc-retrieval-v1.
+        self.db.upsert_asset({
+            "id": "unindexed", "source_kind": "file", "source_identifier": "unindexed",
+            "file_path": "/unused.jpg", "thumbnail_path": "/unused.jpg",
+            "sha256": "unindexed", "filename": "unindexed.jpg", "metadata": {},
+        })
+
+        vec = [1.0] + [0.0] * (DIMENSIONS - 1)
+        # First call fails as a batch, then single-item fallback fails on first item and succeeds on second.
+        calls = {"count": 0}
+        def fake_embed_docs(texts, batch_size=8):
+            calls["count"] += 1
+            if len(texts) > 1:
+                raise RuntimeError("transient batch failure")
+            if calls["count"] == 2:
+                raise ValueError("bad doc")
+            return [vec]
+
+        with patch("photo_search.embeddings.embed_documents", side_effect=fake_embed_docs):
+            first = index_doc_embeddings(self.db, limit=10, batch_size=2, progress=None)
+            second = index_doc_embeddings(self.db, limit=10, batch_size=2, progress=None)
+
+        self.assertEqual(first["embedded"], 1)
+        self.assertEqual(first["failed"], 1)
+        self.assertEqual(first["pending"], 0)
+        self.assertEqual(first["total"], 1)
+        self.assertEqual(doc_embedding_count(self.db), 1)
+        self.assertEqual(second["embedded"], 0)
+        self.assertEqual(second["pending"], 0)
+
+    def test_conversational_fillers_and_cjk_index_parity(self):
+        # Pure-filler queries fall back safely
+        self.assertEqual(query_terms("照片"), ["照片"])
+        self.assertEqual(query_terms("拍照"), ["拍照"])
+        # Single-char '里' inside '五公里' is preserved
+        terms = query_terms("在上海跑了五公里的 Apple Watch 记录")
+        self.assertIn("五公里", terms)
+        self.assertIn("上海", terms)
+        self.assertNotIn("在上海", terms)
+
+        # Conversational query avoids filler noise terms and matches full-scan parity
+        self.add_photo("xj-water", "新疆维吾尔自治区 晚上 手持矿泉水")
+        self.add_photo("noise-photo", "一张普通的室内拍照照片")
+        q = "在新疆晚上对着矿泉水拍照的一张照片"
+        indexed = search(self.db, q, hybrid=False)
+        with patch("photo_search.search._get_cjk_bigram_index", return_value=None):
+            baseline = search(self.db, q, hybrid=False)
+        self.assertEqual(indexed, baseline)
+        self.assertEqual([r["asset_id"] for r in indexed["results"]], ["xj-water"])
+
+    def test_rebuild_all_search_docs_is_idempotent_and_preserves_sha256(self):
+        self.add_photo("p1", "咖啡馆手冲咖啡", axis=0)
+        first = self.db.rebuild_all_search_docs()
+        second = self.db.rebuild_all_search_docs()
+        self.assertEqual(first["visited"], 1)
+        self.assertEqual(second["visited"], 1)
+        self.assertEqual(second["updated"], 0)
+        self.assertEqual(second["unchanged"], 1)
+        self.assertEqual(len(self.db.active_embeddings(EMBEDDING_NAMESPACE)), 1)
+
+    def test_date_only_captured_at_does_not_fabricate_midnight_time_of_day(self):
+        terms = capture_time_terms("2026-08-17")
+        self.assertIn("2026-08-17", terms)
+        self.assertIn("2026年8月17日", terms)
+        self.assertIn("2026年", terms)
+        self.assertIn("8月", terms)
+        self.assertNotIn("00:00", terms)
+        self.assertNotIn("凌晨", terms)
+        self.assertNotIn("晚上", terms)
+        self.assertEqual(capture_time_summary("2026-08-17"), "2026年8月17日")
+
+    def test_compound_zai_exact_match_and_standalone_cjk_content_tokens(self):
+        # Bound lexical compounds containing '在' must not be split
+        self.assertEqual(query_terms("现在"), ["现在"])
+        self.assertEqual(query_terms("在线"), ["在线"])
+        self.assertEqual(query_terms("存在"), ["存在"])
+        self.assertIn("在线", query_terms("在线支付"))
+        self.assertEqual(text_coverage("现在", "现在时间"), 1.0)
+        self.assertEqual(text_coverage("在线", "在线支付"), 1.0)
+        self.assertEqual(text_coverage("了解", "了解更多"), 1.0)
+        self.assertEqual(text_coverage("为了", "为了更好的体验"), 1.0)
+        self.assertEqual(text_coverage("目的", "旅行目的地"), 1.0)
+
+        # Standalone 1-char CJK content nouns survive filler stripping; function chars do not
+        self.assertEqual(query_terms("对着猫拍照"), ["猫"])
+        self.assertIn("猫", query_terms("我的猫"))
+        self.assertNotIn("我", query_terms("我的猫"))
+        self.assertEqual(text_coverage("对着猫拍照", "一只长毛虎斑猫"), 1.0)
+        self.assertEqual(text_coverage("我的猫", "我的订单截图"), 0.0)
+        self.assertEqual(text_coverage("我的猫", "一只橘猫"), 0.5)
+
+        self.add_photo("now-doc", "现在时间 10:00")
+        self.add_photo("online-doc", "在线支付账单")
+        self.add_photo("night-chat", "晚上 聊天界面截图")
+        self.add_photo("night-dog", "晚上 户外小狗散步")
+        self.add_photo("cat-photo", "一只橘猫趴在窗台")
+
+        self.assertEqual([r["asset_id"] for r in search(self.db, "现在", hybrid=False)["results"]], ["now-doc"])
+        self.assertEqual([r["asset_id"] for r in search(self.db, "在线", hybrid=False)["results"]], ["online-doc"])
+        self.assertEqual([r["asset_id"] for r in search(self.db, "对着猫拍照", hybrid=False)["results"]], ["cat-photo"])
+        dog_hits = search(self.db, "晚上拍的狗", hybrid=False)["results"]
+        self.assertEqual(dog_hits[0]["asset_id"], "night-dog")
+        self.assertEqual(dog_hits[0]["text_coverage"], 1.0)
+
+    def test_video_dual_text_vectors_do_not_double_vote_in_rrf(self):
+        def unit_vec(sim: float) -> list[float]:
+            return [sim, math.sqrt(max(0.0, 1.0 - sim * sim))] + [0.0] * (DIMENSIONS - 2)
+
+        # Photo has true cross-modal agreement: pixel (image-retrieval-v1) + doc (doc-retrieval-v1).
+        self.add_photo("photo-cross-modal", "户外风景", axis=0)
+        self.db.upsert_embedding(
+            asset_id="photo-cross-modal", namespace=DOC_EMBEDDING_NAMESPACE,
+            model=EMBEDDING_MODEL, model_revision=EMBEDDING_REVISION,
+            prompt_version=DOC_EMBEDDING_PROMPT, vector=unit_vec(0.68),
+        )
+        # Video has both video-retrieval-v1 and doc-retrieval-v1 (both text summaries).
+        self.db.upsert_asset({
+            "id": "vid-dual-text", "source_kind": "file", "source_identifier": "vid-dual-text",
+            "file_path": "/unused.mp4", "thumbnail_path": "/unused.jpg",
+            "sha256": "vid-dual-text", "filename": "vid.mp4",
+            "metadata": {"media_type": "video", "duration_seconds": 12},
+        })
+        self.db.add_artifact(
+            asset_id="vid-dual-text", kind="annotation", producer="test", input_sha256="vid-dual-text",
+            data={"asset_type": "video", "short_caption": "户外风景"},
+        )
+        self.db.rebuild_search_doc("vid-dual-text")
+        self.db.upsert_embedding(
+            asset_id="vid-dual-text", namespace=VIDEO_EMBEDDING_NAMESPACE,
+            model=EMBEDDING_MODEL, model_revision=EMBEDDING_REVISION,
+            prompt_version=VIDEO_EMBEDDING_PROMPT, vector=unit_vec(0.95),
+        )
+        self.db.upsert_embedding(
+            asset_id="vid-dual-text", namespace=DOC_EMBEDDING_NAMESPACE,
+            model=EMBEDDING_MODEL, model_revision=EMBEDDING_REVISION,
+            prompt_version=DOC_EMBEDDING_PROMPT, vector=unit_vec(0.92),
+        )
+
+        qvec = [1.0] + [0.0] * (DIMENSIONS - 1)
+        with patch("photo_search.search.embed_query", return_value=qvec):
+            res = search(self.db, "雪山日出", limit=10)
+        by_id = {r["asset_id"]: r for r in res["results"]}
+        # Video only receives ONE semantic RRF vote (in doc_ranked), so cross-modal photo outranks it.
+        self.assertEqual([r["asset_id"] for r in res["results"]], ["photo-cross-modal", "vid-dual-text"])
+        self.assertIsNone(by_id["vid-dual-text"].get("visual_similarity"))
+        self.assertAlmostEqual(by_id["vid-dual-text"]["doc_similarity"], 0.95, places=5)
+
+    def test_doc_embedding_skips_empty_ocr_until_annotation_and_clears_skip_on_update(self):
+        self.db.upsert_asset({
+            "id": "ocr-first", "source_kind": "file", "source_identifier": "ocr-first",
+            "file_path": "/unused.jpg", "thumbnail_path": "/unused.jpg",
+            "sha256": "ocr-first", "filename": "ocr-first.jpg", "metadata": {},
+        })
+        # Empty OCR creates search_doc before VLM annotation runs.
+        self.db.add_artifact(
+            asset_id="ocr-first", kind="ocr", producer="apple-vision",
+            input_sha256="ocr-first", data={"text": ""},
+        )
+        self.db.rebuild_search_doc("ocr-first")
+
+        # Must not be prematurely queued or poisoned in processing_skips.
+        vec = [1.0] + [0.0] * (DIMENSIONS - 1)
+        with patch("photo_search.embeddings.embed_documents", return_value=[vec]):
+            before_ann = index_doc_embeddings(self.db, limit=10, progress=None)
+        self.assertEqual(before_ann["embedded"], 0)
+        self.assertEqual(before_ann["skipped_empty"], 0)
+        self.assertFalse(self.db.is_processing_skipped("ocr-first", "doc-embedding"))
+
+        # Even if a prior doc-embedding skip existed, adding an annotation clears it.
+        self.db.mark_processing_skip("ocr-first", "doc-embedding", "transient-error")
+        self.db.add_artifact(
+            asset_id="ocr-first", kind="annotation", producer="qwen",
+            input_sha256="ocr-first", data={"asset_type": "photo", "short_caption": "新疆夜间手持矿泉水"},
+        )
+        self.db.rebuild_search_doc("ocr-first")
+        self.assertFalse(self.db.is_processing_skipped("ocr-first", "doc-embedding"))
+
+        with patch("photo_search.embeddings.embed_documents", return_value=[vec]):
+            after_ann = index_doc_embeddings(self.db, limit=10, progress=None)
+        self.assertEqual(after_ann["embedded"], 1)
+        self.assertEqual(doc_embedding_count(self.db), 1)

@@ -12,6 +12,12 @@ from typing import Any, Iterable
 from .cleanup_previews import prune_superseded_previews
 from .config import APP_HOME, ASSET_DIR, IMPORT_DIR, PREPROCESS_VERSION, ensure_app_dirs
 from .db import Database
+from .geo import (
+    extract_exif_gps,
+    get_cached_locations,
+    is_valid_coordinate,
+    quantize_coordinate,
+)
 from .native import export_library_photos, export_recent_photos
 
 
@@ -52,6 +58,14 @@ def import_photos_manifest(
     if complete and (snapshot.get("strategy") != "all" or len(present) != snapshot.get("library_assets", snapshot.get("library_images"))
                      or ids | failed != present or ids & failed):
         raise ValueError("Incomplete Photos inventory; refusing deletion reconciliation")
+
+    record_cell_keys: list[str] = []
+    for rec in records:
+        if is_valid_coordinate(rec.get("latitude"), rec.get("longitude")):
+            ck, _, _ = quantize_coordinate(float(rec["latitude"]), float(rec["longitude"]))
+            record_cell_keys.append(ck)
+    cached_locations = get_cached_locations(db, record_cell_keys) if record_cell_keys else {}
+
     for record in records:
         is_video = record.get("media_type") == "video"
         # The export cache is already private and durable. Index its one preview
@@ -97,7 +111,26 @@ def import_photos_manifest(
                             preprocess_version="video-frames-5s-v1")
         if sampling_strategy:
             metadata["sampling_strategy"] = sampling_strategy
+
+        lat = record.get("latitude")
+        lon = record.get("longitude")
+        if not is_valid_coordinate(lat, lon) and is_valid_coordinate(
+            old_metadata.get("latitude"), old_metadata.get("longitude")
+        ):
+            lat = old_metadata["latitude"]
+            lon = old_metadata["longitude"]
+        if is_valid_coordinate(lat, lon):
+            metadata["latitude"] = float(lat)
+            metadata["longitude"] = float(lon)
+            cell_key, _, _ = quantize_coordinate(float(lat), float(lon))
+            cached_loc = cached_locations.get(cell_key)
+            if cached_loc and not cached_loc.get("empty"):
+                metadata["location"] = {k: v for k, v in cached_loc.items() if k != "empty"}
+            elif isinstance(old_metadata.get("location"), dict) and old_metadata["location"].get("cell_key") == cell_key:
+                metadata["location"] = old_metadata["location"]
+
         cloud_id = str(record.get("cloud_identifier") or "")
+        location_changed = metadata.get("location") != old_metadata.get("location")
         if unchanged and previous["is_available"] and previous["source_kind"] == source_kind and (
             previous["metadata_json"] == json.dumps(metadata, ensure_ascii=False)
             and (not cloud_id or previous["cloud_identifier"] == cloud_id)
@@ -121,6 +154,8 @@ def import_photos_manifest(
                 "metadata": metadata,
             }
         )
+        if location_changed and previous is not None:
+            db.rebuild_search_doc(record["id"])
         imported += 1
     if complete:
         db.reconcile_photos(present, failed_ids=failed,
@@ -224,6 +259,15 @@ def import_files(
         destination = ASSET_DIR / f"{asset_id}.jpg"
         if not destination.exists():
             _create_jpeg_preview(source, destination)
+        metadata: dict[str, Any] = {"original_path": str(source)}
+        coord = extract_exif_gps(source)
+        if coord is not None:
+            metadata["latitude"] = coord[0]
+            metadata["longitude"] = coord[1]
+            cell_key, _, _ = quantize_coordinate(coord[0], coord[1])
+            cached_loc = get_cached_locations(db, [cell_key]).get(cell_key)
+            if cached_loc and not cached_loc.get("empty"):
+                metadata["location"] = {k: v for k, v in cached_loc.items() if k != "empty"}
         db.upsert_asset(
             {
                 "id": asset_id,
@@ -236,7 +280,7 @@ def import_files(
                 "captured_at": None,
                 "width": None,
                 "height": None,
-                "metadata": {"original_path": str(source)},
+                "metadata": metadata,
             }
         )
         imported += 1

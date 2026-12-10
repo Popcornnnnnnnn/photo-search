@@ -219,6 +219,7 @@ struct IndexedPhoto: Identifiable, Hashable, Sendable {
     let annotation: PhotoAnnotation?
 
     var durationSeconds: Double? = nil
+    var locationDisplayName: String? = nil
     var matchEvidence: PhotoMatchEvidence? = nil
 
     var isVideo: Bool { assetType == "video" }
@@ -232,9 +233,26 @@ struct IndexedPhoto: Identifiable, Hashable, Sendable {
     }
 
     static func videoDuration(from metadata: String) -> Double? {
-        guard let data = metadata.data(using: .utf8),
+        guard metadata.contains("\"duration_seconds\""),
+              let data = metadata.data(using: .utf8),
               let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return value["duration_seconds"] as? Double
+    }
+
+    static func locationDisplayName(from metadata: String) -> String? {
+        guard metadata.contains("\"location\""),
+              let data = metadata.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let loc = root["location"] as? [String: Any] else { return nil }
+        if let display = (loc["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !display.isEmpty {
+            return display
+        }
+        let fallbackParts = [loc["city"], loc["district"], loc["place_name"]]
+            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !fallbackParts.isEmpty else { return nil }
+        return fallbackParts.joined(separator: " · ")
     }
 
     var displayAssetType: String {

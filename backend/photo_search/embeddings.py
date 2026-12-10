@@ -21,6 +21,8 @@ EMBEDDING_PROMPT = f"official-wrapper-{WRAPPER_REVISION[:8]}:document-default-v1
 QUERY_INSTRUCTION = "Retrieve the personal image that best matches this search query."
 VIDEO_EMBEDDING_NAMESPACE = "video-retrieval-v1"
 VIDEO_EMBEDDING_PROMPT = f"official-wrapper-{WRAPPER_REVISION[:8]}:video-summary-v1"
+DOC_EMBEDDING_NAMESPACE = "doc-retrieval-v1"
+DOC_EMBEDDING_PROMPT = f"official-wrapper-{WRAPPER_REVISION[:8]}:doc-summary-v1"
 DIMENSIONS = 2048
 _lock = threading.Lock()
 _query_condition = threading.Condition()
@@ -309,11 +311,160 @@ def index_embeddings(db, *, limit: int = 100, progress=print, stop: threading.Ev
         return {"embedded": processed, "total": total, "pending": remaining, "failed": failed}
 
 
+def doc_embedding_count(db, *, source_kind: str | None = None) -> int:
+    """Count current compatible document-summary vectors, optionally within one source library."""
+    sql = """SELECT COUNT(DISTINCT a.id) FROM embeddings e JOIN assets a ON a.id=e.asset_id
+        WHERE e.namespace=? AND e.prompt_version=?
+        AND e.model=? AND e.model_revision=? AND e.dimensions=?
+        AND e.input_sha256=a.sha256 AND e.is_active=1 AND a.is_available=1"""
+    args = [DOC_EMBEDDING_NAMESPACE, DOC_EMBEDDING_PROMPT, EMBEDDING_MODEL, EMBEDDING_REVISION, DIMENSIONS]
+    if source_kind is not None:
+        sql += " AND a.source_kind=?"
+        args.append(source_kind)
+    return int(db.conn.execute(sql, args).fetchone()[0])
+
+
+def embed_documents(texts: list[str], *, batch_size: int = 8) -> list[list[float]]:
+    """Encode structured document summaries via the MLX text encoder (or PyTorch fallback)."""
+    if not texts:
+        return []
+    backend = query_encoder_backend()
+    if backend.startswith("mlx-text"):
+        from .mlx_query_encoder import mlx_embed_documents
+
+        return mlx_embed_documents(texts, batch_size=batch_size)
+    with _lock:
+        embedder = local_embedder()
+        return [embedder.encode(text=text, document=True) for text in texts]
+
+
+def index_doc_embeddings(
+    db,
+    *,
+    limit: int | None = 200,
+    batch_size: int = 4,
+    progress=print,
+    stop: threading.Event | None = None,
+) -> dict[str, int]:
+    """Incrementally backfill `doc-retrieval-v1` text embeddings over structured photo summaries."""
+    contract = dict(
+        namespace=DOC_EMBEDDING_NAMESPACE,
+        model=EMBEDDING_MODEL,
+        revision=EMBEDDING_REVISION,
+        prompt=DOC_EMBEDDING_PROMPT,
+        dimensions=DIMENSIONS,
+    )
+    stop = stop or threading.Event()
+    with (db.path.parent / "doc-embedding.lock").open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"embedded": 0, "busy": 1}
+        from .db import build_doc_summary
+
+        pending = db.doc_embedding_pending(**contract, limit=limit)
+        total_pending = len(pending)
+        processed = failed = skipped_empty = 0
+        chunk_size = max(1, batch_size)
+        window_size = max(chunk_size, min(64, chunk_size * 8))
+        for start in range(0, total_pending, window_size):
+            if stop.is_set():
+                break
+            with _query_condition:
+                _query_condition.wait_for(lambda: _query_waiters == 0 or stop.is_set())
+            if stop.is_set():
+                break
+            chunk = pending[start:start + window_size]
+            chunk_ids = [asset["id"] for asset in chunk]
+            ann_map = db.active_artifacts_batch(chunk_ids, "annotation")
+            ocr_map = db.active_artifacts_batch(chunk_ids, "ocr")
+            tr_map = db.active_artifacts_batch(chunk_ids, "transcript")
+
+            batch_assets = []
+            batch_texts: list[str] = []
+            for asset in chunk:
+                aid = asset["id"]
+                summary = build_doc_summary(
+                    asset,
+                    annotation=ann_map.get(aid),
+                    ocr=ocr_map.get(aid),
+                    transcript=tr_map.get(aid),
+                )
+                if not summary:
+                    db.mark_processing_skip(aid, "doc-embedding", "empty-doc-summary")
+                    skipped_empty += 1
+                    continue
+                batch_assets.append(asset)
+                batch_texts.append(summary)
+
+            if not batch_assets:
+                continue
+
+            try:
+                vectors = embed_documents(batch_texts, batch_size=chunk_size)
+                if len(vectors) != len(batch_assets):
+                    raise RuntimeError(
+                        f"Expected {len(batch_assets)} document vectors, got {len(vectors)}"
+                    )
+                for asset, vector in zip(batch_assets, vectors):
+                    db.upsert_embedding(
+                        asset_id=asset["id"],
+                        namespace=DOC_EMBEDDING_NAMESPACE,
+                        model=EMBEDDING_MODEL,
+                        model_revision=EMBEDDING_REVISION,
+                        prompt_version=DOC_EMBEDDING_PROMPT,
+                        vector=vector,
+                        input_sha256=asset["sha256"],
+                    )
+                    processed += 1
+                if progress is not None:
+                    progress(f"Doc-embedded {processed}/{total_pending}", flush=True)
+            except (OSError, ValueError, RuntimeError):
+                # Fall back to one-by-one encoding so a single bad document does not block the batch.
+                for asset, summary in zip(batch_assets, batch_texts):
+                    try:
+                        vector = embed_documents([summary], batch_size=1)[0]
+                        db.upsert_embedding(
+                            asset_id=asset["id"],
+                            namespace=DOC_EMBEDDING_NAMESPACE,
+                            model=EMBEDDING_MODEL,
+                            model_revision=EMBEDDING_REVISION,
+                            prompt_version=DOC_EMBEDDING_PROMPT,
+                            vector=vector,
+                            input_sha256=asset["sha256"],
+                        )
+                        processed += 1
+                    except (OSError, ValueError, RuntimeError) as item_error:
+                        db.record_error(asset["id"], "doc-embedding", repr(item_error))
+                        db.mark_processing_skip(asset["id"], "doc-embedding", repr(item_error))
+                        failed += 1
+                if progress is not None:
+                    progress(f"Doc-embedded {processed}/{total_pending}", flush=True)
+            if processed and processed % 256 == 0:
+                try:
+                    import mlx.core as mx
+                    mx.clear_cache()
+                except Exception:
+                    pass
+        remaining = db.doc_embedding_pending(**contract, count=True)
+        total = doc_embedding_count(db)
+        return {
+            "embedded": processed,
+            "total": total,
+            "pending": remaining,
+            "failed": failed,
+            "skipped_empty": skipped_empty,
+        }
+
+
 def compatible(row: dict) -> bool:
     return (
         row["model"] == EMBEDDING_MODEL
         and row["model_revision"] == EMBEDDING_REVISION
-        and ((row.get("namespace", EMBEDDING_NAMESPACE) == EMBEDDING_NAMESPACE and row["prompt_version"] == EMBEDDING_PROMPT)
-             or (row.get("namespace") == VIDEO_EMBEDDING_NAMESPACE and row["prompt_version"] == VIDEO_EMBEDDING_PROMPT))
+        and (
+            (row.get("namespace", EMBEDDING_NAMESPACE) == EMBEDDING_NAMESPACE and row["prompt_version"] == EMBEDDING_PROMPT)
+            or (row.get("namespace") == VIDEO_EMBEDDING_NAMESPACE and row["prompt_version"] == VIDEO_EMBEDDING_PROMPT)
+            or (row.get("namespace") == DOC_EMBEDDING_NAMESPACE and row["prompt_version"] == DOC_EMBEDDING_PROMPT)
+        )
         and row["dimensions"] == DIMENSIONS
     )

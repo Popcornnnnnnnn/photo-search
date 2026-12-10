@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import CoreLocation
 import CryptoKit
 import Foundation
 import Photos
@@ -19,6 +20,8 @@ struct ExportRecord: Codable {
     let thumbnailPath: String?
     let mediaType: String?
     let duration: Double?
+    let latitude: Double?
+    let longitude: Double?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -35,7 +38,94 @@ struct ExportRecord: Codable {
         case thumbnailPath = "thumbnail_path"
         case mediaType = "media_type"
         case duration
+        case latitude
+        case longitude
     }
+}
+
+struct GeocodeCellInput: Decodable {
+    let key: String
+    let latitude: Double
+    let longitude: Double
+}
+
+func validCoordinate(for asset: PHAsset) -> (latitude: Double, longitude: Double)? {
+    guard let location = asset.location else { return nil }
+    let coord = location.coordinate
+    guard CLLocationCoordinate2DIsValid(coord),
+          coord.latitude.isFinite, coord.longitude.isFinite else { return nil }
+    if abs(coord.latitude) < 1e-6 && abs(coord.longitude) < 1e-6 { return nil }
+    return (coord.latitude, coord.longitude)
+}
+
+func batchExportLocations(for localIdentifiers: [String]) -> (locations: [String: [String: Double]], checked: Int) {
+    var locations: [String: [String: Double]] = [:]
+    let unique = Array(Set(localIdentifiers.filter { !$0.isEmpty }))
+    var checked = 0
+    for start in stride(from: 0, to: unique.count, by: 1000) {
+        let end = min(start + 1000, unique.count)
+        let chunk = Array(unique[start..<end])
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: chunk, options: nil)
+        fetched.enumerateObjects { asset, _, _ in
+            checked += 1
+            if let coord = validCoordinate(for: asset) {
+                locations[asset.localIdentifier] = [
+                    "latitude": coord.latitude,
+                    "longitude": coord.longitude,
+                ]
+            }
+        }
+    }
+    return (locations, checked)
+}
+
+func reverseGeocodeBatch(
+    cells: [GeocodeCellInput],
+    delayMs: Int
+) async -> (results: [String: [String: Any]], stoppedReason: String?) {
+    let geocoder = CLGeocoder()
+    let zhLocale = Locale(identifier: "zh_CN")
+    var results: [String: [String: Any]] = [:]
+    var stoppedReason: String? = nil
+
+    for (index, cell) in cells.enumerated() {
+        if index > 0 && delayMs > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+        }
+        let loc = CLLocation(latitude: cell.latitude, longitude: cell.longitude)
+        do {
+            let placemarks = try await geocoder.reverseGeocodeLocation(loc, preferredLocale: zhLocale)
+            if let pm = placemarks.first {
+                results[cell.key] = [
+                    "country": pm.country ?? "",
+                    "iso_country_code": pm.isoCountryCode ?? "",
+                    "admin_area": pm.administrativeArea ?? "",
+                    "sub_admin_area": pm.subAdministrativeArea ?? "",
+                    "city": pm.locality ?? "",
+                    "district": pm.subLocality ?? "",
+                    "thoroughfare": pm.thoroughfare ?? "",
+                    "place_name": pm.name ?? "",
+                    "areas_of_interest": pm.areasOfInterest ?? [],
+                    "ocean": pm.ocean ?? "",
+                    "inland_water": pm.inlandWater ?? "",
+                ]
+            } else {
+                results[cell.key] = ["empty": true]
+            }
+        } catch let clError as CLError {
+            if clError.code == .geocodeFoundNoResult || clError.code == .geocodeFoundPartialResult {
+                results[cell.key] = ["empty": true]
+                continue
+            }
+            // Network or throttling error: stop cleanly and return partial progress.
+            stoppedReason = "cl_error_\(clError.code.rawValue): \(clError.localizedDescription)"
+            break
+        } catch {
+            stoppedReason = error.localizedDescription
+            break
+        }
+    }
+    return (results, stoppedReason)
 }
 
 enum ExportError: Error, CustomStringConvertible {
@@ -278,6 +368,24 @@ struct PhotoExporter {
             let output = URL(fileURLWithPath: outputValue, isDirectory: true)
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
 
+            if let geocodePath = argument("--reverse-geocode") {
+                let raw = try Data(contentsOf: URL(fileURLWithPath: geocodePath))
+                let cells = try JSONDecoder().decode([GeocodeCellInput].self, from: raw)
+                let delayMs = max(0, Int(argument("--delay-ms") ?? "1250") ?? 1250)
+                let (results, stoppedReason) = await reverseGeocodeBatch(cells: cells, delayMs: delayMs)
+                var payload: [String: Any] = [
+                    "results": results,
+                    "requested": cells.count,
+                    "resolved": results.count,
+                ]
+                if let stoppedReason {
+                    payload["stopped_reason"] = stoppedReason
+                }
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                try data.write(to: output.appendingPathComponent("result.json"), options: .atomic)
+                return
+            }
+
             let existingStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
             let noPrompt = CommandLine.arguments.contains("--no-prompt")
             let authorize = CommandLine.arguments.contains("--authorize")
@@ -309,6 +417,21 @@ struct PhotoExporter {
                 let cloudIDs = try JSONDecoder().decode([String].self, from: raw)
                 let (mappings, missing) = batchLocalIdentifiers(for: cloudIDs)
                 let payload: [String: Any] = ["mappings": mappings, "missing": missing]
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                try data.write(to: output.appendingPathComponent("result.json"), options: .atomic)
+                return
+            }
+
+            if let inputPath = argument("--export-locations") {
+                let raw = try Data(contentsOf: URL(fileURLWithPath: inputPath))
+                let localIDs = try JSONDecoder().decode([String].self, from: raw)
+                let (locations, checked) = batchExportLocations(for: localIDs)
+                let payload: [String: Any] = [
+                    "locations": locations,
+                    "requested": localIDs.count,
+                    "checked": checked,
+                    "with_location": locations.count,
+                ]
                 let data = try JSONSerialization.data(withJSONObject: payload)
                 try data.write(to: output.appendingPathComponent("result.json"), options: .atomic)
                 return
@@ -445,6 +568,7 @@ struct PhotoExporter {
                         }
                     }
                     let thumbnail = destination
+                    let coord = validCoordinate(for: asset)
                     let record = ExportRecord(
                         id: id,
                         localIdentifier: asset.localIdentifier,
@@ -459,7 +583,9 @@ struct PhotoExporter {
                         modifiedAt: modifiedAt,
                         thumbnailPath: thumbnail.path,
                         mediaType: isVideo ? "video" : "image",
-                        duration: isVideo ? asset.duration : nil
+                        duration: isVideo ? asset.duration : nil,
+                        latitude: coord?.latitude,
+                        longitude: coord?.longitude
                     )
                     let encoded = try encoder.encode(record)
                     lines.append(String(decoding: encoded, as: UTF8.self))

@@ -178,3 +178,83 @@ def resolve_cloud_identifiers(cloud_ids: list[str]) -> dict[str, str]:
     return _run_cloud_id_mapping(
         "--resolve-cloud-ids", cloud_ids, "Photo exporter failed to resolve cloud identifiers"
     )
+
+
+def export_photo_locations(local_ids: list[str]) -> dict[str, tuple[float, float]]:
+    """Batch-read valid GPS coordinates `(latitude, longitude)` from Apple Photos."""
+    cleaned = [item for item in dict.fromkeys(local_ids) if item]
+    if not cleaned:
+        return {}
+    ensure_native()
+    app_bundle = PHOTO_EXPORTER.parents[2]
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        input_path = tmp_dir / "ids.json"
+        input_path.write_text(json.dumps(cleaned), encoding="utf-8")
+        result_path = tmp_dir / "result.json"
+        started_at = time.time()
+        process = subprocess.run(
+            [
+                "open", "-g", "-W", "-n", str(app_bundle), "--args",
+                "--output", str(tmp_dir), "--export-locations", str(input_path), "--no-prompt",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if process.returncode != 0 or not result_path.is_file() or result_path.stat().st_mtime < started_at - 1:
+            raise NativeHelperError(process.stderr.strip() or "Photo exporter failed to export GPS locations")
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
+        if payload.get("error"):
+            raise NativeHelperError(payload["error"])
+        raw_locations = payload.get("locations") or {}
+        out: dict[str, tuple[float, float]] = {}
+        for local_id, coord in raw_locations.items():
+            if not isinstance(coord, dict):
+                continue
+            lat = coord.get("latitude")
+            lon = coord.get("longitude")
+            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                out[str(local_id)] = (float(lat), float(lon))
+        return out
+
+
+def reverse_geocode_cells(
+    cells: list[dict[str, Any]],
+    *,
+    delay_ms: int = 1250,
+    timeout: int | None = None,
+) -> dict[str, Any]:
+    """Reverse-geocode quantized `(key, latitude, longitude)` cells via macOS CoreLocation."""
+    if not cells:
+        return {"results": {}, "requested": 0, "resolved": 0, "stopped_reason": None}
+    ensure_native()
+    app_bundle = PHOTO_EXPORTER.parents[2]
+    effective_timeout = timeout or max(120, int(len(cells) * (delay_ms / 1000.0 + 3.0)) + 60)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        input_path = tmp_dir / "cells.json"
+        input_path.write_text(json.dumps(cells, ensure_ascii=False), encoding="utf-8")
+        result_path = tmp_dir / "result.json"
+        started_at = time.time()
+        process = subprocess.run(
+            [
+                "open", "-g", "-W", "-n", str(app_bundle), "--args",
+                "--output", str(tmp_dir), "--reverse-geocode", str(input_path),
+                "--delay-ms", str(max(0, int(delay_ms))),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+        )
+        if process.returncode != 0 or not result_path.is_file() or result_path.stat().st_mtime < started_at - 1:
+            raise NativeHelperError(process.stderr.strip() or "Photo exporter failed during reverse geocoding")
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
+        if payload.get("error"):
+            raise NativeHelperError(payload["error"])
+        return {
+            "results": payload.get("results") or {},
+            "requested": int(payload.get("requested", len(cells))),
+            "resolved": int(payload.get("resolved", 0)),
+            "stopped_reason": payload.get("stopped_reason"),
+        }

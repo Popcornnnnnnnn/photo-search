@@ -410,6 +410,57 @@ class MLXQueryEmbedder:
             raise RuntimeError(f"Expected {self.dimensions} dims, got {len(vector)}")
         return normalized(vector)
 
+    def encode_batch(
+        self,
+        texts: list[str],
+        *,
+        document: bool = False,
+        batch_size: int = 8,
+    ) -> list[list[float]]:
+        """Encode multiple texts using right-padded causal last-token pooling.
+
+        Because attention is strictly causal and RoPE positions start at 0,
+        right-padding never affects tokens at indices `< seq_len`, preserving
+        parity with single-item `encode` while improving throughput.
+        """
+        if not texts:
+            return []
+        if len(texts) == 1 or batch_size <= 1:
+            return [self.encode(text, document=document) for text in texts]
+
+        import mlx.core as mx
+
+        tokenized: list[tuple[int, int, list[int]]] = []
+        for idx, text in enumerate(texts):
+            prompt = format_text_prompt(text, document=document)
+            token_ids = self.tokenizer.encode(prompt, add_special_tokens=True).ids
+            if not token_ids or token_ids[-1] != self.endoftext_token_id:
+                raise RuntimeError("Tokenized text did not end with expected <|endoftext|> token")
+            tokenized.append((len(token_ids), idx, token_ids))
+
+        tokenized.sort(key=lambda item: item[0])
+        results: list[list[float] | None] = [None] * len(texts)
+        pad_id = self.endoftext_token_id
+
+        for start in range(0, len(tokenized), batch_size):
+            chunk = tokenized[start:start + batch_size]
+            max_len = chunk[-1][0]
+            padded = [ids + [pad_id] * (max_len - length) for length, _, ids in chunk]
+            input_ids = mx.array(padded, dtype=mx.int32)
+            hidden = self.model(input_ids)
+            last_indices = mx.array([length - 1 for length, _, _ in chunk], dtype=mx.int32)
+            row_indices = mx.arange(len(chunk), dtype=mx.int32)
+            picked = hidden[row_indices, last_indices].astype(mx.float32)
+            mx.eval(picked)
+            rows = picked.tolist()
+            for (_, orig_idx, _), row_vec in zip(chunk, rows):
+                vector = [float(value) for value in row_vec]
+                if len(vector) != self.dimensions:
+                    raise RuntimeError(f"Expected {self.dimensions} dims, got {len(vector)}")
+                results[orig_idx] = normalized(vector)
+
+        return [vec for vec in results if vec is not None]
+
 
 @lru_cache(maxsize=1)
 def mlx_query_embedder() -> MLXQueryEmbedder:
@@ -456,6 +507,13 @@ def mlx_query_resident_bytes() -> int:
 def mlx_embed_query(query: str) -> tuple[float, ...]:
     with _lock:
         return tuple(mlx_query_embedder().encode(query))
+
+
+def mlx_embed_documents(texts: list[str], *, batch_size: int = 8) -> list[list[float]]:
+    if not texts:
+        return []
+    with _lock:
+        return mlx_query_embedder().encode_batch(texts, document=True, batch_size=batch_size)
 
 
 def _cosine(left: list[float], right: list[float]) -> float:

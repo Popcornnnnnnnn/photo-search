@@ -14,6 +14,7 @@ xcrun swiftc \
   -o "$app_dir/Contents/MacOS/photo-export" \
   -framework AVFoundation \
   -framework AppKit \
+  -framework CoreLocation \
   -framework Photos
 
 xcrun swiftc \

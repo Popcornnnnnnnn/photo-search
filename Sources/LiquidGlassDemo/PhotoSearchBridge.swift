@@ -237,6 +237,7 @@ struct BridgePhotoItem: Codable, Sendable, Equatable {
     var matchVisual: Bool
     var matchLabel: String
     var canOpenInPhotos: Bool
+    var locationName: String? = nil
 
     init(photo: IndexedPhoto, canOpenInPhotos: Bool) {
         self.id = photo.id
@@ -261,6 +262,7 @@ struct BridgePhotoItem: Codable, Sendable, Equatable {
         self.matchVisual = photo.matchEvidence?.visualMatched ?? false
         self.matchLabel = photo.matchEvidence?.label ?? ""
         self.canOpenInPhotos = canOpenInPhotos
+        self.locationName = photo.locationDisplayName
     }
 }
 

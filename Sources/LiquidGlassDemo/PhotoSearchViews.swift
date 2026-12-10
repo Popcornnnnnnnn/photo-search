@@ -817,6 +817,9 @@ struct PhotoInspector: View {
                         if let duration = photo.displayDuration { metadataRow(String(localized: "Duration", bundle: .module), duration) }
                         if let model = photo.model { metadataRow("Model", model) }
                         if let capturedAt = photo.displayCapturedAt { metadataRow("Captured", capturedAt) }
+                        if let location = photo.locationDisplayName {
+                            metadataRow(String(localized: "Location", bundle: .module), location)
+                        }
                         if let width = photo.width, let height = photo.height {
                             metadataRow("Size", "\(width) × \(height)")
                         }
@@ -1124,7 +1127,10 @@ struct PhotoOneUpView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(theme.textPrimary)
                     if let position = store.selectedPositionLabel {
-                        Text(position).font(.caption2).foregroundStyle(theme.textSecondary)
+                        let subtitle = photo.locationDisplayName.map { "\($0) · \(position)" } ?? position
+                        Text(subtitle).font(.caption2).foregroundStyle(theme.textSecondary)
+                    } else if let location = photo.locationDisplayName {
+                        Text(location).font(.caption2).foregroundStyle(theme.textSecondary)
                     }
                 }
                 .lineLimit(1)

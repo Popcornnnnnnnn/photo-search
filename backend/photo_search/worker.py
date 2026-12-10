@@ -22,6 +22,7 @@ from .config import (
 )
 from .cleanup_previews import prune_superseded_previews
 from .db import Database
+from .geo import backfill_locations
 from .indexer import index_assets, pending_annotation_assets
 from .native import export_library_photos
 from .qwen import ModelProviderError, QwenClient
@@ -38,7 +39,16 @@ from .local_model import (
 )
 from .sources import import_photos_manifest
 from .embedding_worker import load_embedding_status, pending_embedding_count, run_embedding_batch
-from .embeddings import embedding_count
+from .embeddings import (
+    DIMENSIONS,
+    DOC_EMBEDDING_NAMESPACE,
+    DOC_EMBEDDING_PROMPT,
+    EMBEDDING_MODEL,
+    EMBEDDING_REVISION,
+    embedding_count,
+    index_doc_embeddings,
+    unload_query_embedder,
+)
 from .sync_store import publish_sync_if_enabled
 
 
@@ -268,6 +278,41 @@ def run_full_library_worker() -> dict[str, Any]:
             # Match the library denominator and publish newly imported/embedded
             # changes to reader Macs before any annotation defer/early-return.
             with Database() as db:
+                try:
+                    geo_summary = backfill_locations(
+                        db,
+                        export_photos_gps=False,
+                        include_files=False,
+                        limit_geocode=25,
+                    )
+                    state["locations_resolved_cells"] = geo_summary["apple_resolved_cells"]
+                    state["locations_remaining_cells"] = geo_summary["remaining_cells"]
+                except Exception as error:
+                    state["locations_error"] = f"{type(error).__name__}: {error}"
+                try:
+                    pending_docs = db.doc_embedding_pending(
+                        namespace=DOC_EMBEDDING_NAMESPACE,
+                        model=EMBEDDING_MODEL,
+                        revision=EMBEDDING_REVISION,
+                        prompt=DOC_EMBEDDING_PROMPT,
+                        dimensions=DIMENSIONS,
+                        count=True,
+                    )
+                    if isinstance(pending_docs, int) and pending_docs > 0:
+                        try:
+                            doc_summary = index_doc_embeddings(
+                                db,
+                                limit=WORKER_BATCH_SIZE,
+                                progress=lambda *a, **kw: None,
+                            )
+                        finally:
+                            unload_query_embedder()
+                        if not doc_summary.get("busy"):
+                            state["doc_embedded"] = doc_summary.get("total", 0)
+                            state["doc_embedding_pending"] = doc_summary.get("pending", 0)
+                            state.pop("doc_embedding_error", None)
+                except Exception as error:
+                    state["doc_embedding_error"] = f"{type(error).__name__}: {error}"
                 embedded = embedding_count(db, source_kind="apple-photos-full")
                 _record_worker_sync(db, state)
             state.update(embeddings=visual.get("status"), embedded=embedded,

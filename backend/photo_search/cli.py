@@ -24,7 +24,7 @@ from .worker import (
     stop_indexing_now,
 )
 from .network import load_network_status, recover_model_connection
-from .embeddings import index_embeddings
+from .embeddings import index_doc_embeddings, index_embeddings
 
 
 def parser() -> argparse.ArgumentParser:
@@ -97,6 +97,33 @@ def parser() -> argparse.ArgumentParser:
 
     status_cmd = commands.add_parser("sync-status", help="Show local and iCloud Drive sync state")
     status_cmd.add_argument("--sync-dir", type=Path, help="Override the iCloud Drive sync folder")
+
+    backfill_loc = commands.add_parser(
+        "backfill-locations",
+        help="Read GPS coordinates, reverse-geocode unique grid cells, and update search_docs",
+    )
+    backfill_loc.add_argument("--limit-geocode", type=int, help="Maximum unique grid cells to reverse-geocode via CoreLocation")
+    backfill_loc.add_argument("--offline-only", action="store_true", help="Skip CoreLocation network lookups and only apply cached/offline data")
+    backfill_loc.add_argument("--delay-ms", type=int, default=1250, help="Delay between CoreLocation requests in milliseconds")
+    backfill_loc.add_argument("--no-photos-gps", action="store_true", help="Skip querying Apple Photos for missing GPS coordinates")
+    backfill_loc.add_argument("--sync-push", action="store_true", help="Push updated metadata and search docs to iCloud Drive after backfill")
+    backfill_loc.add_argument("--sync-dir", type=Path, help="Override the iCloud Drive sync folder when using --sync-push")
+
+    rebuild_docs = commands.add_parser(
+        "rebuild-search-docs",
+        help="Rebuild search_docs and search_fts with derived local time-of-day and calendar terms",
+    )
+    rebuild_docs.add_argument("--sync-push", action="store_true", help="Push updated search docs to iCloud Drive after rebuild")
+    rebuild_docs.add_argument("--sync-dir", type=Path, help="Override the iCloud Drive sync folder when using --sync-push")
+
+    backfill_docs = commands.add_parser(
+        "backfill-doc-embeddings",
+        help="Backfill doc-retrieval-v1 text embeddings over structured photo summaries",
+    )
+    backfill_docs.add_argument("--limit", type=int, default=0, help="Maximum assets to embed (0 means all pending)")
+    backfill_docs.add_argument("--batch-size", type=int, default=4, help="Batch size for local text encoding")
+    backfill_docs.add_argument("--sync-push", action="store_true", help="Push updated embeddings to iCloud Drive after backfill")
+    backfill_docs.add_argument("--sync-dir", type=Path, help="Override the iCloud Drive sync folder when using --sync-push")
 
     prepare = commands.add_parser("benchmark-prepare", help="Prepare image/text embedding inputs")
     prepare.add_argument("directory")
@@ -279,6 +306,50 @@ def main(argv: list[str] | None = None) -> int:
 
             with Database() as db:
                 print(json.dumps(sync_status(db, sync_dir=args.sync_dir), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "backfill-locations":
+            from .geo import backfill_locations
+            from .sync_store import sync_push
+
+            with Database() as db:
+                summary = backfill_locations(
+                    db,
+                    export_photos_gps=not args.no_photos_gps,
+                    limit_geocode=args.limit_geocode,
+                    offline_only=args.offline_only,
+                    delay_ms=args.delay_ms,
+                    progress=lambda msg: print(msg, file=sys.stderr, flush=True),
+                )
+                if args.sync_push:
+                    summary["sync"] = sync_push(db, sync_dir=args.sync_dir)
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "rebuild-search-docs":
+            from .sync_store import sync_push
+
+            with Database() as db:
+                summary = db.rebuild_all_search_docs()
+                if args.sync_push:
+                    summary["sync"] = sync_push(db, sync_dir=args.sync_dir)
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "backfill-doc-embeddings":
+            from .sync_store import sync_push
+
+            if args.limit < 0:
+                raise ValueError("limit must be non-negative")
+            if args.batch_size < 1:
+                raise ValueError("batch-size must be positive")
+            with Database() as db:
+                summary = index_doc_embeddings(
+                    db,
+                    limit=None if args.limit == 0 else args.limit,
+                    batch_size=args.batch_size,
+                    progress=lambda msg, **kw: print(msg, file=sys.stderr, flush=True),
+                )
+                if args.sync_push:
+                    summary["sync"] = sync_push(db, sync_dir=args.sync_dir)
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
             return 0
         if args.command == "benchmark-prepare":
             cases = None

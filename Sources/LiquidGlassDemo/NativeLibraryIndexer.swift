@@ -197,6 +197,8 @@ struct NativeAssetMetadata: Sendable {
     let isVideo: Bool
     let isScreenshot: Bool
     let durationSeconds: Double?
+    var latitude: Double? = nil
+    var longitude: Double? = nil
 }
 
 struct NativeVisionResult: Sendable {
@@ -495,6 +497,13 @@ enum NativeLibraryIndexer {
         ]
         if let duration = metadata.durationSeconds, duration.isFinite, duration >= 0 {
             assetMeta["duration_seconds"] = duration
+        }
+        if let lat = metadata.latitude, let lon = metadata.longitude,
+           lat.isFinite, lon.isFinite,
+           (-90.0...90.0).contains(lat), (-180.0...180.0).contains(lon),
+           !(abs(lat) < 1e-6 && abs(lon) < 1e-6) {
+            assetMeta["latitude"] = lat
+            assetMeta["longitude"] = lon
         }
         let metadataJSONData = try JSONSerialization.data(withJSONObject: assetMeta, options: [.sortedKeys])
         let metadataJSON = String(decoding: metadataJSONData, as: UTF8.self)
@@ -869,6 +878,13 @@ final class NativeIndexerStore {
                         let isScreenshot = asset.mediaSubtypes.contains(.photoScreenshot)
                         let ext = isVideo ? "mov" : "jpg"
                         let capturedAt = asset.creationDate.map { isoFormatter.string(from: $0) }
+                        let coord = asset.location?.coordinate
+                        let validCoord: (Double, Double)? = coord.flatMap { c in
+                            guard c.latitude.isFinite, c.longitude.isFinite,
+                                  (-90.0...90.0).contains(c.latitude), (-180.0...180.0).contains(c.longitude),
+                                  !(abs(c.latitude) < 1e-6 && abs(c.longitude) < 1e-6) else { return nil }
+                            return (c.latitude, c.longitude)
+                        }
                         let metadata = NativeAssetMetadata(
                             assetID: assetID,
                             sourceIdentifier: asset.localIdentifier,
@@ -878,7 +894,9 @@ final class NativeIndexerStore {
                             height: asset.pixelHeight,
                             isVideo: isVideo,
                             isScreenshot: isScreenshot,
-                            durationSeconds: isVideo ? asset.duration : nil
+                            durationSeconds: isVideo ? asset.duration : nil,
+                            latitude: validCoord?.0,
+                            longitude: validCoord?.1
                         )
 
                         do {

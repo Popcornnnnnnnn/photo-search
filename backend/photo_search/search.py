@@ -9,6 +9,8 @@ from .db import Database
 from .qwen import QwenClient
 from .embeddings import (
     DIMENSIONS,
+    DOC_EMBEDDING_NAMESPACE,
+    DOC_EMBEDDING_PROMPT,
     EMBEDDING_MODEL,
     EMBEDDING_NAMESPACE,
     EMBEDDING_PROMPT,
@@ -30,9 +32,67 @@ MIN_VISUAL_TEXT_COVERAGE = 0.25
 # image vectors. Calibrated separately against password/login false positives
 # and relevant cycling videos; lexical matches remain eligible independently.
 MIN_VIDEO_SIMILARITY = 0.55
+# Text-encoded structured photo summaries (`doc-retrieval-v1`) share the
+# text-to-text cosine scale. Calibrated independently against positive benchmark
+# queries and negative distractors on the live library.
+MIN_DOC_SIMILARITY = 0.56
+MIN_UNCORROBORATED_DOC_SIMILARITY = 0.60
+MIN_STRONG_DOC_SIMILARITY = 0.65
 MIN_TEXT_COVERAGE = 0.50
 
-_STOPWORDS_RE = re.compile(r"帮我找|找一下|之前|那张|一张|那个|视频|照片|截图|图片|画面|里面|的|了")
+_STOPWORDS = (
+    "帮我找",
+    "找一下",
+    "帮我查",
+    "查一下",
+    "搜一下",
+    "有没有",
+    "请问",
+    "那一张",
+    "哪一张",
+    "哪两张",
+    "哪张",
+    "那张",
+    "一张",
+    "这张",
+    "那个",
+    "这个",
+    "的时候",
+    "时候",
+    "之前",
+    "对着",
+    "拍的",
+    "拍照",
+    "拍摄",
+    "拍到",
+    "里面",
+    "里边",
+    "当中",
+    "之中",
+    "视频",
+    "照片",
+    "截图",
+    "图片",
+    "画面",
+    "一下",
+    "在",
+    "的",
+    "了",
+)
+_ZAI_PROTECTED_PREV = "现存所实自内外潜健不正仍犹重贵志好"
+_ZAI_PROTECTED_NEXT = "线场校职乎意于世座售途读编逃案握"
+_STOPWORDS_RE = re.compile(
+    "|".join(
+        f"(?<![{_ZAI_PROTECTED_PREV}])在(?![{_ZAI_PROTECTED_NEXT}])"
+        if word == "在"
+        else re.escape(word)
+        for word in _STOPWORDS
+    )
+)
+_STANDALONE_CJK_STOP = frozenset(
+    "我你他她它这那有是去来上下中里前后内外年月日号个张只条块件把被给跟和与或也都还就才又再很太最不没对"
+)
+_STANDALONE_CJK_RE = re.compile(r"(?<![\u3400-\u9fff])[\u3400-\u9fff](?![\u3400-\u9fff])")
 _CHUNK_RE = re.compile(r"[A-Za-z0-9_./:+-]{2,}|[\u3400-\u9fff]{2,}")
 _CJK_FULL_RE = re.compile(r"[\u3400-\u9fff]+")
 _CJK_BIGRAM_RUN_RE = re.compile(r"[\u3400-\u9fff]{2,}")
@@ -161,7 +221,7 @@ def _score_lexical_cjk_indexed(
         return None
 
     weighted_terms = [(term, max(1.0, 5.0 - idx * 0.15)) for idx, term in enumerate(terms)]
-    significant = _STOPWORDS_RE.sub("", query_lower_full)
+    significant = _STOPWORDS_RE.sub(" ", query_lower_full)
     pos_mask = 0
     pos_count = 0
     for idx, character in enumerate(significant):
@@ -170,9 +230,7 @@ def _score_lexical_cjk_indexed(
             pos_count += 1
     cov_terms: list[tuple[str, int]] = []
     if pos_count > 0:
-        for cov_term in fallback_terms(significant):
-            if len(cov_term) < 2:
-                continue
+        for cov_term in _coverage_terms(significant):
             span_mask = 0
             for match in re.finditer(re.escape(cov_term), significant):
                 span_mask |= ((1 << (match.end() - match.start())) - 1) << match.start()
@@ -249,7 +307,9 @@ def _score_lexical_cjk_indexed(
         score = doc_scores[i]
         if score <= 0.0:
             continue
-        if pos_count == 0:
+        if query_lower and i in needle_hits[query_lower]:
+            coverage = 1.0
+        elif pos_count == 0:
             coverage = 1.0 if (query_lower_full and i in needle_hits[query_lower_full]) else 0.0
         else:
             hit_mask = 0
@@ -271,6 +331,7 @@ class _EmbeddingIndex:
     asset_ids_set: frozenset[str]
     asset_to_rows: dict[str, tuple[int, ...]]
     is_video: Any
+    is_doc: Any
     base_thresholds: Any
     raw_f32: Any
     norms_f64: Any
@@ -294,6 +355,8 @@ def _get_embedding_index(db: Database, version: tuple[int, int, int]) -> _Embedd
         image_prompt=EMBEDDING_PROMPT,
         video_namespace=VIDEO_EMBEDDING_NAMESPACE,
         video_prompt=VIDEO_EMBEDDING_PROMPT,
+        doc_namespace=DOC_EMBEDDING_NAMESPACE,
+        doc_prompt=DOC_EMBEDDING_PROMPT,
     )
     if not rows:
         index = _EmbeddingIndex(
@@ -303,6 +366,7 @@ def _get_embedding_index(db: Database, version: tuple[int, int, int]) -> _Embedd
             asset_ids_set=frozenset(),
             asset_to_rows={},
             is_video=None,
+            is_doc=None,
             base_thresholds=None,
             raw_f32=None,
             norms_f64=None,
@@ -374,10 +438,15 @@ def _get_embedding_index(db: Database, version: tuple[int, int, int]) -> _Embedd
         dtype=bool,
         count=n,
     )
+    is_doc = np.fromiter(
+        (ns == DOC_EMBEDDING_NAMESPACE for ns in namespaces_list),
+        dtype=bool,
+        count=n,
+    )
     base_thresholds = np.where(
         is_video,
         MIN_VIDEO_SIMILARITY,
-        MIN_UNCORROBORATED_VISUAL_SIMILARITY,
+        np.where(is_doc, MIN_UNCORROBORATED_DOC_SIMILARITY, MIN_UNCORROBORATED_VISUAL_SIMILARITY),
     )
     asset_ids = tuple(asset_ids_list)
     index = _EmbeddingIndex(
@@ -387,6 +456,7 @@ def _get_embedding_index(db: Database, version: tuple[int, int, int]) -> _Embedd
         asset_ids_set=frozenset(asset_ids),
         asset_to_rows={aid: tuple(indices) for aid, indices in asset_to_rows_mut.items()},
         is_video=is_video,
+        is_doc=is_doc,
         base_thresholds=base_thresholds,
         raw_f32=raw_f32,
         norms_f64=norms_f64,
@@ -429,9 +499,9 @@ def _score_embeddings(
     candidate_indices: list[int] | None,
     query_vector: list[float],
     supported_text_ids: set[str],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if candidate_indices is not None and not candidate_indices:
-        return []
+        return [], []
     _validate_candidates(index, candidate_indices, len(query_vector))
 
     import numpy as np
@@ -444,7 +514,9 @@ def _score_embeddings(
         thresholds = thresholds.copy()
         for asset_id in supported_text_ids:
             for row_idx in index.asset_to_rows.get(asset_id, ()):
-                if not index.is_video[row_idx]:
+                if index.is_doc[row_idx]:
+                    thresholds[row_idx] = MIN_DOC_SIMILARITY
+                elif not index.is_video[row_idx]:
                     thresholds[row_idx] = MIN_VISUAL_SIMILARITY
 
     if candidate_indices is None:
@@ -469,33 +541,76 @@ def _score_embeddings(
         verify_thresholds = thresholds[verify_pos]
 
     if len(verify_rows) == 0:
-        return []
+        return [], []
 
     sub = index.raw_f32[verify_rows].astype(np.float64)
     sub /= index.norms_f64[verify_rows, None]
     exact_sims = sub @ query_f64
 
-    ranked: list[dict[str, Any]] = []
+    visual_best: dict[str, float] = {}
+    video_best: dict[str, float] = {}
+    doc_best: dict[str, float] = {}
     for pos in np.flatnonzero(exact_sims >= verify_thresholds):
         row_idx = int(verify_rows[pos])
+        asset_id = index.asset_ids[row_idx]
         similarity = float(exact_sims[pos])
-        ranked.append({
-            "asset_id": index.asset_ids[row_idx],
-            "score": similarity,
-            "visual_similarity": similarity,
-        })
-    return ranked
+        if index.is_doc[row_idx]:
+            if similarity > doc_best.get(asset_id, -2.0):
+                doc_best[asset_id] = similarity
+        elif index.is_video[row_idx]:
+            if similarity > video_best.get(asset_id, -2.0):
+                video_best[asset_id] = similarity
+        else:
+            if similarity > visual_best.get(asset_id, -2.0):
+                visual_best[asset_id] = similarity
+
+    # Both `video-retrieval-v1` and `doc-retrieval-v1` encode text summaries;
+    # avoid double-counting a video across both semantic RRF lists when it has both.
+    for asset_id, similarity in video_best.items():
+        if asset_id in doc_best:
+            if similarity > doc_best[asset_id]:
+                doc_best[asset_id] = similarity
+        elif similarity > visual_best.get(asset_id, -2.0):
+            visual_best[asset_id] = similarity
+
+    visual_ranked = [
+        {"asset_id": asset_id, "score": similarity, "visual_similarity": similarity}
+        for asset_id, similarity in visual_best.items()
+    ]
+    doc_ranked = [
+        {"asset_id": asset_id, "score": similarity, "doc_similarity": similarity}
+        for asset_id, similarity in doc_best.items()
+    ]
+    return visual_ranked, doc_ranked
+
+
+def standalone_cjk_terms(text: str) -> list[str]:
+    """Extract isolated 1-char CJK content tokens (e.g. 猫/狗/水) left after filler separation."""
+    return list(dict.fromkeys(
+        ch for ch in _STANDALONE_CJK_RE.findall(text)
+        if ch not in _STANDALONE_CJK_STOP
+    ))
+
+
+def _coverage_terms(significant: str) -> list[str]:
+    return list(dict.fromkeys([
+        *(term for term in fallback_terms(significant) if len(term) >= 2),
+        *standalone_cjk_terms(significant),
+    ]))
 
 
 def text_coverage(query: str, text: str) -> float:
     query_lower = query.lower()
-    significant = _STOPWORDS_RE.sub("", query_lower)
+    query_trimmed = query_lower.strip()
+    if query_trimmed and query_trimmed in text:
+        return 1.0
+    significant = _STOPWORDS_RE.sub(" ", query_lower)
     positions = {index for index, character in enumerate(significant) if character.isalnum()}
     if not positions:
         return 1.0 if query_lower in text else 0.0
     covered: set[int] = set()
-    for term in fallback_terms(significant):
-        if len(term) < 2 or term not in text:
+    for term in _coverage_terms(significant):
+        if term not in text:
             continue
         for match in re.finditer(re.escape(term), significant):
             covered.update(range(match.start(), match.end()))
@@ -513,6 +628,17 @@ def fallback_terms(query: str) -> list[str]:
             if len(chunk) > size:
                 chinese_ngrams.extend(chunk[index:index + size] for index in range(len(chunk) - size + 1))
     return list(dict.fromkeys([normalized, *chunks, *chinese_ngrams]))
+
+
+def query_terms(query: str) -> list[str]:
+    """Extract lexical search terms after dropping conversational filler words."""
+    cleaned = " ".join(_STOPWORDS_RE.sub(" ", query.lower()).split())
+    if cleaned:
+        terms = [term for term in fallback_terms(cleaned) if len(term.strip()) >= 2]
+        combined = list(dict.fromkeys([*terms, *standalone_cjk_terms(cleaned)]))
+        if combined:
+            return combined
+    return [term for term in fallback_terms(query) if len(term.strip()) >= 2]
 
 
 def _fts_quote(term: str) -> str:
@@ -552,7 +678,7 @@ def score_lexical_docs(
     requested_type_set = set(requested_types)
     weighted_terms = [(term, max(1.0, 5.0 - index * 0.15)) for index, term in enumerate(terms)]
 
-    significant = _STOPWORDS_RE.sub("", query_lower_full)
+    significant = _STOPWORDS_RE.sub(" ", query_lower_full)
     pos_mask = 0
     pos_count = 0
     for index, character in enumerate(significant):
@@ -561,9 +687,7 @@ def score_lexical_docs(
             pos_count += 1
     cov_terms: list[tuple[str, int]] = []
     if pos_count > 0:
-        for cov_term in fallback_terms(significant):
-            if len(cov_term) < 2:
-                continue
+        for cov_term in _coverage_terms(significant):
             span_mask = 0
             for match in re.finditer(re.escape(cov_term), significant):
                 span_mask |= ((1 << (match.end() - match.start())) - 1) << match.start()
@@ -589,7 +713,9 @@ def score_lexical_docs(
             score += 2.0
         if score <= 0.0:
             continue
-        if pos_count == 0:
+        if query_lower and query_lower in text:
+            coverage = 1.0
+        elif pos_count == 0:
             coverage = 1.0 if query_lower_full in text else 0.0
         else:
             hit_mask = 0
@@ -615,17 +741,20 @@ def search(
     query = query.strip()
     if not query:
         return {"query": query, "plan": {"terms": [], "retrieval": "lexical"}, "results": []}
-    plan: dict[str, Any] = {"terms": fallback_terms(query), "asset_types": [], "intent": query}
+    plan: dict[str, Any] = {"terms": query_terms(query), "asset_types": [], "intent": query}
     if expand:
         try:
             expanded = QwenClient().expand_query(query)
             terms = [str(term).strip().lower() for term in expanded.get("terms", []) if str(term).strip()]
             plan = expanded
-            plan["terms"] = list(dict.fromkeys([query.lower(), *terms, *fallback_terms(query)]))
+            plan["terms"] = list(dict.fromkeys([query.lower(), *terms, *query_terms(query)]))
         except Exception as error:
             plan["expansion_error"] = str(error)
 
-    terms = [term for term in plan.get("terms", []) if len(term.strip()) >= 2]
+    terms = [
+        term for term in plan.get("terms", [])
+        if len(term.strip()) >= 2 or (len(term.strip()) == 1 and _CJK_FULL_RE.fullmatch(term.strip()))
+    ]
     requested_types = {str(value) for value in plan.get("asset_types", [])}
     query_lower = query.lower().strip()
     identifiers = _IDENT_RE.findall(query_lower)
@@ -710,17 +839,17 @@ def search(
         elif use_fts:
             if asset_type is None:
                 vector_indices = None
-                vector_count = len(index.asset_ids)
+                vector_count = len(index.asset_ids_set)
             else:
                 vector_indices = [i for i, kind in enumerate(index.asset_types) if kind == asset_type]
-                vector_count = len(vector_indices)
+                vector_count = len({index.asset_ids[i] for i in vector_indices})
         else:
             if asset_type is None and index.asset_ids_set <= documents.keys():
                 vector_indices = None
-                vector_count = len(index.asset_ids)
+                vector_count = len(index.asset_ids_set)
             else:
                 vector_indices = [i for i, aid in enumerate(index.asset_ids) if aid in documents]
-                vector_count = len(vector_indices)
+                vector_count = len({index.asset_ids[i] for i in vector_indices})
         plan["embedding_count"] = vector_count
         if vector_count:
             try:
@@ -742,11 +871,18 @@ def search(
                         i for i in row_iter
                         if all(token in documents[index.asset_ids[i]]["search_text"].lower() for token in identifiers)
                     ]
-                ranked = _score_embeddings(index, candidate_indices, query_vector, supported_text_ids)
-                ranked.sort(key=lambda item: (-item["score"], item["asset_id"]))
-                eligible = strong_text_ids | {item["asset_id"] for item in ranked}
-                results = [item for item in merge_rankings(lexical, ranked, FUSION_CANDIDATES)
-                           if item["asset_id"] in eligible]
+                visual_ranked, doc_ranked = _score_embeddings(index, candidate_indices, query_vector, supported_text_ids)
+                visual_ranked.sort(key=lambda item: (-item["score"], item["asset_id"]))
+                doc_ranked.sort(key=lambda item: (-item["score"], item["asset_id"]))
+                eligible = (
+                    strong_text_ids
+                    | {item["asset_id"] for item in visual_ranked}
+                    | {item["asset_id"] for item in doc_ranked}
+                )
+                results = [
+                    item for item in merge_rankings(lexical, visual_ranked, FUSION_CANDIDATES, doc=doc_ranked)
+                    if item["asset_id"] in eligible
+                ]
                 plan["retrieval"] = "hybrid"
             except Exception as error:
                 plan["embedding_error"] = f"{type(error).__name__}: {error}"
@@ -776,20 +912,32 @@ def search(
             "annotation": artifact["data"] if artifact else None,
             "match_evidence": {
                 "text_matched": result.get("text_coverage", 0) > 0,
-                "visual_matched": result.get("visual_similarity") is not None,
+                "visual_matched": (
+                    result.get("visual_similarity") is not None
+                    or result.get("doc_similarity") is not None
+                ),
                 "is_video": row["asset_type"] == "video",
             },
         })
     plan["match_status"] = "none" if not output else "matches" if (
-        output[0].get("text_coverage", 0) >= 0.8 or output[0].get("visual_similarity", 0) >= 0.5
+        output[0].get("text_coverage", 0) >= 0.8
+        or output[0].get("visual_similarity", 0) >= 0.5
+        or output[0].get("doc_similarity", 0) >= MIN_STRONG_DOC_SIMILARITY
     ) else "possible"
     return {"query": query, "plan": plan, "results": output}
 
 
-def merge_rankings(lexical: list[dict], visual: list[dict], limit: int) -> list[dict]:
+def merge_rankings(
+    lexical: list[dict],
+    visual: list[dict],
+    limit: int,
+    *,
+    doc: list[dict] | None = None,
+) -> list[dict]:
     """Fuse ranks rather than adding incompatible lexical and cosine scores."""
     combined: dict[str, dict] = {}
-    for ranking in (lexical[:limit], visual[:limit]):
+    rankings: tuple[list[dict], ...] = (lexical[:limit], visual[:limit], (doc or [])[:limit])
+    for ranking in rankings:
         for rank, item in enumerate(ranking, 1):
             result = combined.setdefault(item["asset_id"], {
                 "asset_id": item["asset_id"], "score": 0.0, "matched_terms": [],
@@ -800,28 +948,11 @@ def merge_rankings(lexical: list[dict], visual: list[dict], limit: int) -> list[
                 result["text_coverage"] = item.get("text_coverage", 0)
             if "visual_similarity" in item:
                 result["visual_similarity"] = item["visual_similarity"]
+            if "doc_similarity" in item:
+                result["doc_similarity"] = item["doc_similarity"]
     results = sorted(combined.values(), key=lambda item: (-item["score"], item["asset_id"]))
     # Preserve the existing benchmark's strong lexical match ahead of visual lookalikes.
     if lexical and (len(lexical) == 1 or lexical[0]["score"] >= LEXICAL_CONFIDENCE_RATIO * lexical[1]["score"]):
         preferred = lexical[0]["asset_id"]
         results.sort(key=lambda item: item["asset_id"] != preferred)
     return results
-
-# >>> fast-anything: photo_search.search.score_lexical_docs >>>
-# Uses the verified Rust port. FAST_ANYTHING_DISABLE=1 runs the Python above instead.
-# Undo with:  fast-anything disable photo_search.search.score_lexical_docs
-def _fast_anything_load():
-    import os, sys
-    if os.environ.get("FAST_ANYTHING_DISABLE"):
-        return None
-    lib = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.fast/lib"))
-    if lib not in sys.path:
-        sys.path.append(lib)
-    try:
-        from fa_photo_search_search_score_lexical_docs import score_lexical_docs
-    except ImportError:
-        return None
-    return score_lexical_docs
-score_lexical_docs = _fast_anything_load() or score_lexical_docs
-del _fast_anything_load
-# <<< fast-anything: photo_search.search.score_lexical_docs <<<
