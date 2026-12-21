@@ -1,22 +1,16 @@
-# Repository Working Agreement
+Photo Search provides local semantic search over Apple Photos. Read [PROJECT.md](PROJECT.md) for the backend, checks and working tree rules.
 
-Read [PROJECT.md](PROJECT.md) for the overall product layout, verification commands, and dirty working tree preservation rules, and [CLAUDE.md](CLAUDE.md) for SwiftUI/AppKit code and test conventions.
-
-## Raycast Extension (`raycast/`)
-
-- Whenever you edit any file under `raycast/`, run `./scripts/refresh_raycast.sh` (which runs `npm run build` / `ray build -e dist` to compile into `~/.config/raycast/extensions/photo-search` and refresh Raycast in ~1 second) before finishing.
-- Do **not** leave `npm run dev` (`ray develop`) running in the background or ask the user to keep a terminal window open. Use `npm run dev` only interactively when live Raycast logs are needed, and stop it afterward.
-- Run `./scripts/install_git_hooks.sh` once per clone to auto-refresh Raycast after Git commits, merges/pulls, branch checkouts, and rebases touching `raycast/`.
-
-## Multi-Mac Sync (Primary Writer Mac + Reader Mac)
-
-- Deliver verified Photo Search changes (Swift app, backend, or Raycast extension) through the `Popcornnnnnnnn/photo-search` Git repository (`main`) so all Macs stay on the same commit.
-- **Standard macOS app release & update flow (Sparkle):**
-  1. On the primary writer Mac, cut a signed, notarized Sparkle release with `./scripts/release.sh --version <X.Y.Z> [--build N] [--prerelease]` (using the configured Developer ID certificate and either the `notarytool` keychain profile or `PHOTO_SEARCH_NOTARY_KEY` / `PHOTO_SEARCH_NOTARY_KEY_ID` / `PHOTO_SEARCH_NOTARY_ISSUER`).
-  2. Commit and push the regenerated `appcast.xml` to `origin/main` so `SUFeedURL` serves the new build immediately.
-  3. Install the stapled `dist/Photo Search.app` into `/Applications/Photo Search.app` on the primary writer Mac.
-  4. On any companion reader Mac (e.g., Ember), update the app in-app via Sparkle (**Photo Search → Check for Updates…**); do **not** rebuild or run `codesign` over SSH on the reader Mac.
-- **Backend / Raycast sync on companion reader Mac** (see your local `DEVICES.md` / linked environments for its checkout path):
-  1. Fast-forward/pull the latest `main` commit (preserving any unrelated local changes).
-  2. Run `./scripts/refresh_raycast.sh` when `raycast/` changed.
-  3. Preserve the reader Mac's `sync_role = reader` configuration and `com.popcornnn.photo-search.reader-sync` LaunchAgent; never install writer LaunchAgents (`worker` / `network`) or LM Studio configs on a reader Mac.
+- Run `scripts/verify.sh` and inspect the snapshot. Use `--no-visual` for build and tests only or `swift test` for tests alone.
+- SwiftPM product `LiquidGlassDemo` targets Swift 6 and macOS 15. Run one instance with `swift run LiquidGlassDemo`. Keep `--snapshot <path> [--size WxH] [--view about]` and `--icon <path>` windowless and deterministic, with onboarding disabled for snapshots.
+- Prefer SwiftUI, SF Symbols and macOS HIG conventions. Gate newer APIs with availability checks and fallbacks. Keep the Debug menu behind `#if DEBUG`.
+- Use four spaces, async/await and actors. Extract pure logic and cover it with one Swift Testing `@Suite` per subject in `Tests/LiquidGlassDemoTests/`. Use `@Test`, `#expect` and `@MainActor` for UI isolation.
+- Document public APIs, parameters, results and errors. Restrict private comments to non-obvious intent. Use `AppLog` categories, `L10n` resource tables and the shared `ErrorStore` alert.
+- Use DesignSystem tokens, theme colors and `.themedBorder`. Keep `ThemeStore.palettes` aligned with `ThemeSwatch.all`. Label controls and combine system and app accessibility overrides through `GlassA11y` and environment keys.
+- Keep single main and About windows. Share the app's ThemeStore with the tray. ContentView owns UIState, TransparencyModel and SystemAppearance and publishes focused values for ShellCommands.
+- Keep UI observables on the main actor and `@State` private. Restore Prefs keys at initialization and persist changes in didSet. Recreate LaunchAtLogin when settings open.
+- Bridge missing SwiftUI features via WindowConfigurator with observed version changes. Inject ThemeStore into each HeaderAccessoryController hosting view.
+- Parse packaged `photosearch://` links in DeepLink and route in ContentView. Preserve packaged-app guards for LaunchAtLogin and Sparkle, including feed and key checks.
+- After any `raycast/` edit run `./scripts/refresh_raycast.sh` to rebuild into `~/.config/raycast/extensions/photo-search`. Run `./scripts/install_git_hooks.sh` once per clone. Stop interactive `npm run dev` after debugging.
+- Deliver through `main`. See [RELEASE.md](RELEASE.md) for signing and notarization. Keep `app.yml` public-only. `scripts/build_app.sh` packages the app.
+- On the writer Mac, `./scripts/release.sh --version <X.Y.Z> [--build N] [--prerelease]` publishes the signed DMG. Commit and push regenerated `appcast.xml` to origin/main and install the stapled app into `/Applications/Photo Search.app`.
+- For requested reader updates use Sparkle only, never remote rebuilds or signing. Fast-forward backend and Raycast changes preserving local edits, then refresh changed Raycast code. Preserve `sync_role = reader` and `com.popcornnn.photo-search.reader-sync`. Never install writer worker/network agents or LM Studio configs there.
