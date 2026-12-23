@@ -49,6 +49,8 @@ All five protocol invariants plus `TypeOK` and `NoDeadlock` **hold at `77bd601`*
    Read the changed lines in `backend/photo_search/sync_store.py` and verify every step boundary in `.agents/skills/verify-sync-store/spec/SyncStore.tla` still matches the real code one-to-one (an indivisible step in TLA+ must be an indivisible file replace or SQLite transaction in Python). Update `SyncStore.tla` (and `view.mjs` if step labels change) to reflect the code as written — including if a guard was removed or reordered. Never weaken an invariant in `SyncStore.tla` or drop it from `SyncStore.cfg` to make a run pass.
 3. **Run the model checker with `/statechart`:**
    Use the pstack `/statechart` skill on `.agents/skills/verify-sync-store/spec/SyncStore.tla` with config `.agents/skills/verify-sync-store/spec/SyncStore.cfg` and view `.agents/skills/verify-sync-store/spec/view.mjs`, writing output to a fresh scratch directory outside this repository.
+   Without the skill, run TLC directly from the repo root. Use a JDK's `java` (the macOS stub is not one) and set `TLA2TOOLS` to a local TLC 2.19 `tla2tools.jar`.
+   `java -cp "$TLA2TOOLS" tlc2.TLC -workers 1 -metadir "$(mktemp -d)" -config .agents/skills/verify-sync-store/spec/SyncStore.cfg .agents/skills/verify-sync-store/spec/SyncStore.tla`
 4. **Interpret the report:**
    - **Every invariant in `SyncStore.cfg` plus `NoDeadlock` must hold** (exit 0, zero violations, zero unchecked rules). Any violation is a regression or a modeling drift that must be investigated.
    - **Never accept "Rules not checked"**: if TLC hits a state cap before checking every invariant, tighten symmetry/irrelevant state rather than dropping invariants.
