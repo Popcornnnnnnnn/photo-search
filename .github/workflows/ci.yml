@@ -2,16 +2,51 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
+    tags: ['v*']
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      skip_mac: ${{ steps.scope.outputs.skip_mac }}
+      skip_backend: ${{ steps.scope.outputs.skip_backend }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - id: scope
+        if: github.ref_type != 'tag'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Manual runs and missing history keep all checks enabled.
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || exit 0
+          git -c core.whitespace=-blank-at-eol diff --check "$BASE" HEAD -- docs/ '*.md'
+          if git diff --quiet --no-renames "$BASE" HEAD -- ':!docs/' ':!README.md' ':!README.zh-CN.md' ':!AGENTS.md' ':!backend/photo_search/' ':!backend/tests/' ':!backend/README.md'; then
+            echo "skip_mac=true" >> "$GITHUB_OUTPUT"
+          fi
+          if git diff --quiet --no-renames "$BASE" HEAD -- ':!docs/' ':!README.md' ':!README.zh-CN.md' ':!AGENTS.md' ':!Sources/' ':!Resources/'; then
+            echo "skip_backend=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build-test:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_mac != 'true') }}
     name: Build & test (macOS)
     runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1
@@ -19,11 +54,14 @@ jobs:
           xcode-version: latest-stable
 
       - name: Cache SwiftPM build
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: .build
           key: ${{ runner.os }}-spm-${{ hashFiles('Package.swift') }}
           restore-keys: ${{ runner.os }}-spm-
+
+      - name: Build native Photos and Vision helpers
+        run: PHOTO_SEARCH_CODESIGN_IDENTITY=- backend/scripts/build_native.sh
 
       # Hard gate: package must build and all tests must pass.
       - name: Build & test
@@ -31,26 +69,32 @@ jobs:
 
       # Best-effort visual artifact (headless ImageRenderer). Never fails the run.
       - name: Render snapshot
-        run: scripts/verify.sh
+        run: |
+          "$(swift build --show-bin-path)/LiquidGlassDemo" --snapshot verify-artifacts/screenshot.png --size 1180x760
+          test -s verify-artifacts/screenshot.png
         continue-on-error: true
 
       - name: Upload snapshot
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: snapshot
           path: verify-artifacts/screenshot.png
           if-no-files-found: ignore
 
   backend-test:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_backend != 'true') }}
     name: Backend & shared search ranking
-    runs-on: macos-15
-    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+      - name: Install shell for the offline reader installer test
+        run: sudo apt-get update && sudo apt-get install -y zsh
       - name: Install test dependencies
         run: python -m pip install -e 'backend[chatgpt]' 'numpy>=1.26,<3'
       - name: Test backend without loading models or accessing Photos
